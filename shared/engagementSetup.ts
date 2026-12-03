@@ -6,10 +6,10 @@
 
 export type LegalEntity = {
   id: string;
-  engagementId: string;
+  periodId: string;
   code: string;
   name: string;
-  /** LE code of the parent within the same engagement; null for a root */
+  /** LE code of the parent within the same period; null for a root */
   parentCode: string | null;
   entityType: string;
   country: string;
@@ -37,7 +37,7 @@ export type LegalEntity = {
 
 export type LegalEntityInput = Omit<
   LegalEntity,
-  'id' | 'engagementId' | 'ownershipTotalPct' | 'createdAt' | 'updatedAt'
+  'id' | 'periodId' | 'ownershipTotalPct' | 'createdAt' | 'updatedAt'
 >;
 
 export type LegalEntityPatch = Partial<Omit<LegalEntityInput, 'code'>>;
@@ -52,9 +52,9 @@ export type ImportResult = {
 /** Engagement Configuration answers, keyed by the `key` of each form field (SECTIONS in EngagementSetup.tsx). */
 export type EngagementConfigValues = Record<string, string>;
 
-/** One saved configuration: the answers for a single legal entity (LE Name) of an engagement. */
+/** One saved configuration: the answers for a single legal entity (LE Name) of a period. */
 export type EngagementConfigRecord = {
-  engagementId: string;
+  periodId: string;
   /** the LE Name from legal_entity_master this row belongs to */
   entityName: string;
   /** all answers; `entity_name` is always this row's single entity */

@@ -88,22 +88,22 @@ function checkDates(e: { acquisitionDate: string | null; disposalDate: string | 
 export class LegalEntityService {
   constructor(private readonly repo = new LegalEntityRepository()) {}
 
-  list(engagementId: string): Promise<LegalEntity[]> {
-    return this.repo.list(pool, engagementId);
+  list(periodId: string): Promise<LegalEntity[]> {
+    return this.repo.list(pool, periodId);
   }
 
-  async create(engagementId: string, body: unknown): Promise<LegalEntity> {
+  async create(periodId: string, body: unknown): Promise<LegalEntity> {
     const input = parseInput(body);
     checkDates(input);
     try {
       return await withTransaction(async (tx) => {
-        if (await this.repo.findByCode(tx, engagementId, input.code)) {
-          throw conflict(`LE Code “${input.code}” already exists in this engagement`);
+        if (await this.repo.findByCode(tx, periodId, input.code)) {
+          throw conflict(`LE Code “${input.code}” already exists in this period`);
         }
-        if (input.parentCode && !(await this.repo.findByCode(tx, engagementId, input.parentCode))) {
-          throw badRequest(`Parent “${input.parentCode}” does not exist in this engagement`);
+        if (input.parentCode && !(await this.repo.findByCode(tx, periodId, input.parentCode))) {
+          throw badRequest(`Parent “${input.parentCode}” does not exist in this period`);
         }
-        return this.repo.insert(tx, engagementId, {
+        return this.repo.insert(tx, periodId, {
           ...input,
           ownershipTotalPct: total(input.ownershipDirectPct, input.ownershipIndirectPct),
         });
@@ -113,12 +113,12 @@ export class LegalEntityService {
     }
   }
 
-  async update(engagementId: string, code: string, body: unknown): Promise<LegalEntity> {
+  async update(periodId: string, code: string, body: unknown): Promise<LegalEntity> {
     if (!isObj(body)) throw badRequest('Body must be a JSON object');
     if ('code' in body && body.code !== code) throw badRequest('LE Code cannot be changed');
     try {
       return await withTransaction(async (tx) => {
-        const current = await this.repo.findByCode(tx, engagementId, code);
+        const current = await this.repo.findByCode(tx, periodId, code);
         if (!current) throw notFound(`Entity “${code}” not found`);
 
         // validate the merged result so partial patches obey the same rules as create
@@ -127,14 +127,14 @@ export class LegalEntityService {
 
         if (merged.parentCode) {
           if (merged.parentCode === code) throw badRequest('An entity cannot be its own parent');
-          await this.assertNoCycle(tx, engagementId, code, merged.parentCode);
+          await this.assertNoCycle(tx, periodId, code, merged.parentCode);
         }
 
         const patch: LegalEntityPatch & { ownershipTotalPct: number } = {
           ownershipTotalPct: total(merged.ownershipDirectPct, merged.ownershipIndirectPct),
         };
         for (const k of PATCHABLE) if (k in body) (patch as Record<string, unknown>)[k] = merged[k];
-        const saved = await this.repo.update(tx, engagementId, code, patch);
+        const saved = await this.repo.update(tx, periodId, code, patch);
         return saved!;
       });
     } catch (e) {
@@ -142,9 +142,9 @@ export class LegalEntityService {
     }
   }
 
-  async remove(engagementId: string, code: string): Promise<void> {
+  async remove(periodId: string, code: string): Promise<void> {
     try {
-      const gone = await this.repo.delete(pool, engagementId, code);
+      const gone = await this.repo.delete(pool, periodId, code);
       if (!gone) throw notFound(`Entity “${code}” not found`);
     } catch (e) {
       const err = translateDbError(e);
@@ -159,7 +159,7 @@ export class LegalEntityService {
    * file and codes that already exist are skipped; an unknown parent imports the entity as a root.
    * All-or-nothing for the rows that pass — one transaction.
    */
-  async importMany(engagementId: string, body: unknown): Promise<ImportResult> {
+  async importMany(periodId: string, body: unknown): Promise<ImportResult> {
     const rowsIn = isObj(body) ? body.entities : undefined;
     if (!Array.isArray(rowsIn)) throw badRequest('Body must be { "entities": [...] }');
     if (rowsIn.length > MAX_IMPORT_ROWS) throw badRequest(`At most ${MAX_IMPORT_ROWS} entities per import`);
@@ -168,7 +168,7 @@ export class LegalEntityService {
     const orphaned: ImportResult['orphaned'] = [];
     try {
       const inserted = await withTransaction(async (tx) => {
-        const existing = new Set((await this.repo.list(tx, engagementId)).map((e) => e.code));
+        const existing = new Set((await this.repo.list(tx, periodId)).map((e) => e.code));
         const valid = new Map<string, LegalEntityInput>();
 
         rowsIn.forEach((raw, i) => {
@@ -202,7 +202,7 @@ export class LegalEntityService {
             break;
           }
           for (const e of ready) {
-            out.push(await this.repo.insert(tx, engagementId, {
+            out.push(await this.repo.insert(tx, periodId, {
               ...e, ownershipTotalPct: total(e.ownershipDirectPct, e.ownershipIndirectPct),
             }));
             done.add(e.code);
@@ -218,9 +218,9 @@ export class LegalEntityService {
   }
 
   /** Walk up from the proposed parent; reaching `code` means the move would create a loop. */
-  private async assertNoCycle(db: Parameters<LegalEntityRepository['list']>[0], engagementId: string, code: string, parentCode: string) {
-    const byCode = new Map((await this.repo.list(db, engagementId)).map((e) => [e.code, e]));
-    if (!byCode.has(parentCode)) throw badRequest(`Parent “${parentCode}” does not exist in this engagement`);
+  private async assertNoCycle(db: Parameters<LegalEntityRepository['list']>[0], periodId: string, code: string, parentCode: string) {
+    const byCode = new Map((await this.repo.list(db, periodId)).map((e) => [e.code, e]));
+    if (!byCode.has(parentCode)) throw badRequest(`Parent “${parentCode}” does not exist in this period`);
     let cur: string | null = parentCode;
     const seen = new Set<string>();
     while (cur && !seen.has(cur)) {

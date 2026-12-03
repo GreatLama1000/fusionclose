@@ -4,7 +4,7 @@ import type { Queryable } from '../db/pool';
 /** Data layer for `legal_entity_master`. SQL only — no validation or business rules (see services/). */
 
 type Row = {
-  id: string; engagement_id: string; le_code: string; le_name: string; parent_code: string | null;
+  id: string; period_id: string; le_code: string; le_name: string; parent_code: string | null;
   entity_type: string; country: string; ownership_direct_pct: string; ownership_indirect_pct: string;
   ownership_total_pct: string; nci_pct: string | null; consolidation_pct: string | null;
   consolidation_method: string; consolidation_structure: string | null; local_currency: string;
@@ -17,7 +17,7 @@ const num = (v: string | null) => (v === null ? null : Number(v));
 
 const toEntity = (r: Row): LegalEntity => ({
   id: r.id,
-  engagementId: r.engagement_id,
+  periodId: r.period_id,
   code: r.le_code,
   name: r.le_name,
   parentCode: r.parent_code,
@@ -72,29 +72,29 @@ type Writable = LegalEntityInput & { ownershipTotalPct: number };
 const keys = Object.keys(COLUMNS) as (keyof typeof COLUMNS)[];
 
 export class LegalEntityRepository {
-  async list(db: Queryable, engagementId: string): Promise<LegalEntity[]> {
+  async list(db: Queryable, periodId: string): Promise<LegalEntity[]> {
     const { rows } = await db.query<Row>(
-      'SELECT * FROM legal_entity_master WHERE engagement_id = $1 ORDER BY created_at, le_code',
-      [engagementId],
+      'SELECT * FROM legal_entity_master WHERE period_id = $1 ORDER BY created_at, le_code',
+      [periodId],
     );
     return rows.map(toEntity);
   }
 
-  async findByCode(db: Queryable, engagementId: string, code: string): Promise<LegalEntity | null> {
+  async findByCode(db: Queryable, periodId: string, code: string): Promise<LegalEntity | null> {
     const { rows } = await db.query<Row>(
-      'SELECT * FROM legal_entity_master WHERE engagement_id = $1 AND le_code = $2',
-      [engagementId, code],
+      'SELECT * FROM legal_entity_master WHERE period_id = $1 AND le_code = $2',
+      [periodId, code],
     );
     return rows[0] ? toEntity(rows[0]) : null;
   }
 
-  async insert(db: Queryable, engagementId: string, e: Writable): Promise<LegalEntity> {
+  async insert(db: Queryable, periodId: string, e: Writable): Promise<LegalEntity> {
     const cols = keys.map((k) => COLUMNS[k]);
     const placeholders = cols.map((_, i) => `$${i + 2}`);
     const { rows } = await db.query<Row>(
-      `INSERT INTO legal_entity_master (engagement_id, ${cols.join(', ')})
+      `INSERT INTO legal_entity_master (period_id, ${cols.join(', ')})
        VALUES ($1, ${placeholders.join(', ')}) RETURNING *`,
-      [engagementId, ...keys.map((k) => e[k])],
+      [periodId, ...keys.map((k) => e[k])],
     );
     return toEntity(rows[0]);
   }
@@ -102,31 +102,31 @@ export class LegalEntityRepository {
   /** Partial update; returns null when the entity does not exist. `code` is not patchable. */
   async update(
     db: Queryable,
-    engagementId: string,
+    periodId: string,
     code: string,
     patch: LegalEntityPatch & { ownershipTotalPct?: number },
   ): Promise<LegalEntity | null> {
     const sets: string[] = [];
-    const params: unknown[] = [engagementId, code];
+    const params: unknown[] = [periodId, code];
     for (const k of keys) {
       if (k === 'code' || !(k in patch)) continue;
       params.push((patch as Record<string, unknown>)[k]);
       sets.push(`${COLUMNS[k]} = $${params.length}`);
     }
-    if (!sets.length) return this.findByCode(db, engagementId, code);
+    if (!sets.length) return this.findByCode(db, periodId, code);
     const { rows } = await db.query<Row>(
       `UPDATE legal_entity_master SET ${sets.join(', ')}, updated_at = now()
-       WHERE engagement_id = $1 AND le_code = $2 RETURNING *`,
+       WHERE period_id = $1 AND le_code = $2 RETURNING *`,
       params,
     );
     return rows[0] ? toEntity(rows[0]) : null;
   }
 
   /** Returns true when a row was deleted. The parent FK rejects deleting an entity that still has children. */
-  async delete(db: Queryable, engagementId: string, code: string): Promise<boolean> {
+  async delete(db: Queryable, periodId: string, code: string): Promise<boolean> {
     const { rowCount } = await db.query(
-      'DELETE FROM legal_entity_master WHERE engagement_id = $1 AND le_code = $2',
-      [engagementId, code],
+      'DELETE FROM legal_entity_master WHERE period_id = $1 AND le_code = $2',
+      [periodId, code],
     );
     return (rowCount ?? 0) > 0;
   }

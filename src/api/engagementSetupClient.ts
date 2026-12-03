@@ -33,27 +33,28 @@ export async function request<T>(path: string, init?: { method?: string; body?: 
   return json as T;
 }
 
-const eng = (id: string) => `/engagements/${encodeURIComponent(id)}`;
+/** everything below is scoped to one project period (project_details.period_id) */
+const eng = (periodId: string) => `/periods/${encodeURIComponent(periodId)}`;
 
 export const engagementSetupApi = {
   /* Legal Entity Master */
-  listEntities: (engagementId: string, signal?: AbortSignal) =>
-    request<LegalEntity[]>(`${eng(engagementId)}/entities`, { signal }),
-  createEntity: (engagementId: string, entity: LegalEntityInput) =>
-    request<LegalEntity>(`${eng(engagementId)}/entities`, { method: 'POST', body: entity }),
-  updateEntity: (engagementId: string, code: string, patch: LegalEntityPatch) =>
-    request<LegalEntity>(`${eng(engagementId)}/entities/${encodeURIComponent(code)}`, { method: 'PATCH', body: patch }),
-  deleteEntity: (engagementId: string, code: string) =>
-    request<void>(`${eng(engagementId)}/entities/${encodeURIComponent(code)}`, { method: 'DELETE' }),
-  importEntities: (engagementId: string, entities: LegalEntityInput[]) =>
-    request<ImportResult>(`${eng(engagementId)}/entities/import`, { method: 'POST', body: { entities } }),
+  listEntities: (periodId: string, signal?: AbortSignal) =>
+    request<LegalEntity[]>(`${eng(periodId)}/entities`, { signal }),
+  createEntity: (periodId: string, entity: LegalEntityInput) =>
+    request<LegalEntity>(`${eng(periodId)}/entities`, { method: 'POST', body: entity }),
+  updateEntity: (periodId: string, code: string, patch: LegalEntityPatch) =>
+    request<LegalEntity>(`${eng(periodId)}/entities/${encodeURIComponent(code)}`, { method: 'PATCH', body: patch }),
+  deleteEntity: (periodId: string, code: string) =>
+    request<void>(`${eng(periodId)}/entities/${encodeURIComponent(code)}`, { method: 'DELETE' }),
+  importEntities: (periodId: string, entities: LegalEntityInput[]) =>
+    request<ImportResult>(`${eng(periodId)}/entities/import`, { method: 'POST', body: { entities } }),
 
   /* Engagement Configuration */
-  listConfigs: (engagementId: string, signal?: AbortSignal) =>
-    request<EngagementConfigRecord[]>(`${eng(engagementId)}/configs`, { signal }),
-  deleteConfig: (engagementId: string, entityName: string) =>
-    request<void>(`${eng(engagementId)}/configs/${encodeURIComponent(entityName)}`, { method: 'DELETE' }),
+  listConfigs: (periodId: string, signal?: AbortSignal) =>
+    request<EngagementConfigRecord[]>(`${eng(periodId)}/configs`, { signal }),
+  deleteConfig: (periodId: string, entityName: string) =>
+    request<void>(`${eng(periodId)}/configs/${encodeURIComponent(entityName)}`, { method: 'DELETE' }),
   /** one row is written per entity in `input.entityNames`; resolves to the rows written */
-  saveConfigs: (engagementId: string, input: SaveEngagementConfigInput) =>
-    request<EngagementConfigRecord[]>(`${eng(engagementId)}/configs`, { method: 'PUT', body: input }),
+  saveConfigs: (periodId: string, input: SaveEngagementConfigInput) =>
+    request<EngagementConfigRecord[]>(`${eng(periodId)}/configs`, { method: 'PUT', body: input }),
 };

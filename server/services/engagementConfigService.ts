@@ -48,14 +48,14 @@ export class EngagementConfigService {
     private readonly entities = new LegalEntityRepository(),
   ) {}
 
-  /** Every saved configuration of the engagement, oldest first. */
-  list(engagementId: string): Promise<EngagementConfigRecord[]> {
-    return this.repo.list(pool, engagementId);
+  /** Every saved configuration of the period, oldest first. */
+  list(periodId: string): Promise<EngagementConfigRecord[]> {
+    return this.repo.list(pool, periodId);
   }
 
   /** Deletes the saved configuration of one legal entity. */
-  async remove(engagementId: string, entityName: string): Promise<void> {
-    if (!(await this.repo.delete(pool, engagementId, entityName))) {
+  async remove(periodId: string, entityName: string): Promise<void> {
+    if (!(await this.repo.delete(pool, periodId, entityName))) {
       throw notFound(`No saved configuration for “${entityName}”`);
     }
   }
@@ -65,17 +65,17 @@ export class EngagementConfigService {
    * with `entity_name` set to that row's entity; an entity that already has a row is updated in place.
    * Returns the rows written.
    */
-  async save(engagementId: string, body: unknown): Promise<EngagementConfigRecord[]> {
+  async save(periodId: string, body: unknown): Promise<EngagementConfigRecord[]> {
     const { entityNames, values } = parseInput(body);
     try {
       return await withTransaction(async (tx) => {
-        const known = new Set((await this.entities.list(tx, engagementId)).map((e) => e.name));
+        const known = new Set((await this.entities.list(tx, periodId)).map((e) => e.name));
         const unknown = entityNames.filter((n) => !known.has(n));
         if (unknown.length) throw badRequest(`Not in the Legal Entity Master: ${unknown.join(', ')}`);
 
         const saved: EngagementConfigRecord[] = [];
         for (const name of entityNames) {
-          saved.push(await this.repo.upsert(tx, engagementId, name, { ...values, entity_name: name }));
+          saved.push(await this.repo.upsert(tx, periodId, name, { ...values, entity_name: name }));
         }
         return saved;
       });

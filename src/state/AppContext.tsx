@@ -1,6 +1,7 @@
 import React, { createContext, useContext, useMemo, useState, useCallback } from 'react';
 import { RouteKey } from '../routes';
 import { Comment, COMMENT_SEED } from '../components/CommentsPanel';
+import { DEFAULT_PERIOD_ID } from '../api/period';
 
 export type User = {
   email: string;
@@ -36,7 +37,13 @@ const readAuth = () => {
 type ModuleKey = 'buscomb' | 'gaap' | 'proforma' | 'carve';
 
 /** A closed period opened read-only from My Workspace (design: `wsArchive`). */
-export type WsArchive = { name: string; period: string; lock: string } | null;
+export type WsArchive = { name: string; period: string; lock: string; periodId: string } | null;
+
+/** the working period survives a page reload within the session */
+const PERIOD_KEY = 'fc_active_period';
+const readActivePeriod = () => {
+  try { return sessionStorage.getItem(PERIOD_KEY) || DEFAULT_PERIOD_ID; } catch { return DEFAULT_PERIOD_ID; }
+};
 
 type Ctx = {
   route: RouteKey;
@@ -58,6 +65,14 @@ type Ctx = {
   toggleWsFav: (id: string) => void;
   wsArchive: WsArchive;
   setWsArchive: (a: WsArchive) => void;
+  /** the client period being worked on (project_details.period_id), picked in My Workspace */
+  activePeriodId: string;
+  setActivePeriodId: (periodId: string) => void;
+  /**
+   * The period every screen loads — Command Center, Legal Entity Master, org chart, configuration:
+   * the archived period while one is open read-only, otherwise the active period.
+   */
+  periodId: string;
   /** true once the user has signed in; the app shows the Login screen until then */
   isAuthed: boolean;
   /** checks the hardcoded credentials; on success signs in and lands on Home. Returns false on a mismatch. */
@@ -112,6 +127,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   }
   const [wsFav, setWsFav] = useState<Record<string, boolean>>({});
   const [wsArchive, setWsArchive] = useState<WsArchive>(null);
+  const [activePeriodId, setActivePeriodIdState] = useState(readActivePeriod);
+  const setActivePeriodId = useCallback((id: string) => {
+    setActivePeriodIdState(id);
+    try { sessionStorage.setItem(PERIOD_KEY, id); } catch { /* blocked storage */ }
+  }, []);
   const [isAuthed, setIsAuthed] = useState(readAuth);
   const [currentUserEmail, setCurrentUserEmail] = useState(() => (readAuth() ? ADMIN_USER.email : seedUsers[0].email));
 
@@ -202,6 +222,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     }, []),
     wsArchive,
     setWsArchive,
+    activePeriodId,
+    setActivePeriodId,
+    periodId: wsArchive?.periodId ?? activePeriodId,
     isAuthed, login, logout,
     users: seedUsers,
     currentUser,

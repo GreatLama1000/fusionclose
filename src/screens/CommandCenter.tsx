@@ -661,12 +661,17 @@ function setupStage({ summary, loading, error }: SetupSummaryState): Stage {
 /* ---------- screen ---------- */
 
 export default function CommandCenter() {
-  const { navTo, modOn, toggleModule, wsArchive, setWsArchive, currentUser } = useApp();
+  const { navTo, modOn, toggleModule, wsArchive, setWsArchive, currentUser, periodId } = useApp();
   const welcome = useWelcomeMessage(currentUser.name);
-  const setup = useEngagementSetupSummary();
+  // Stage 1 for the selected period (the archived one while it is open read-only)
+  const setup = useEngagementSetupSummary(periodId);
   const stages = useMemo(() => [setupStage(setup), ...STAGES.slice(1)], [setup]);
-  const tenantName = setup.summary?.tenantName ?? (setup.loading ? 'Loading…' : 'ClientCo Industries Group');
+  const tenantName = setup.summary?.tenantName ?? (setup.loading ? 'Loading…' : 'Unknown client');
   const entityLabel = setup.summary ? entityCountLabel(setup.summary) : '—';
+  // "Q3 2026 open" / "Q2 2026 locked" for the selected period
+  const periodLine = setup.summary?.period
+    ? `${setup.summary.period.label} ${setup.summary.period.status === 'LOCKED' ? 'locked' : setup.summary.period.status === 'SOFT_CLOSED' ? 'soft-closed' : 'open'}`
+    : '—';
 
   const modCount = MODULE_TILES.filter((m) => modOn[m.key]).length;
   const modEnabledLabel = `${modCount} of 4 enabled`;
@@ -852,7 +857,7 @@ export default function CommandCenter() {
               {archived ? wsArchive.name : tenantName}
             </div>
             <div style={{ fontSize: '11.5px', color: '#65708C', marginTop: '2px', fontStyle: 'italic' }}>
-              {archived ? `30 entities · ${wsArchive.period} locked` : `${entityLabel} · Q3 2026 open`}
+              {`${entityLabel} · ${periodLine}`}
             </div>
             <button
               className="fc-btn"

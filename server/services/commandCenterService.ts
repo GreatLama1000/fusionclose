@@ -2,6 +2,7 @@ import type { EngagementSetupSummary, SetupPartStatus } from '../../shared/comma
 import { pool } from '../db/pool';
 import { translateDbError } from '../errors';
 import { CommandCenterRepository, SetupFacts } from '../repositories/commandCenterRepository';
+import { durationLabel } from './workspaceService';
 
 /**
  * Business logic for the Command Center. All database access goes through CommandCenterRepository,
@@ -30,12 +31,12 @@ function completion(f: SetupFacts, org: EngagementSetupSummary['orgChart']['stat
   return Math.round((parts.reduce((a, b) => a + b, 0) / parts.length) * 100);
 }
 
-export function toSetupSummary(engagementId: string, f: SetupFacts): EngagementSetupSummary {
+export function toSetupSummary(periodId: string, f: SetupFacts): EngagementSetupSummary {
   const org = orgChartStatus(f.entityCount, f.rootCount);
   const completionPct = completion(f, org);
   return {
-    engagementId,
-    tenantName: f.rootCount === 1 ? f.rootNames[0] ?? null : null,
+    periodId,
+    tenantName: f.project?.tenantName ?? (f.rootCount === 1 ? f.rootNames[0] ?? null : null),
     entities: {
       total: f.entityCount,
       active: f.entityCount - f.deconsolidatedCount,
@@ -50,15 +51,18 @@ export function toSetupSummary(engagementId: string, f: SetupFacts): EngagementS
     completionPct,
     status: completionPct >= 100 ? 'Done' : completionPct === 0 ? 'Not started' : 'In progress',
     lastUpdatedAt: f.lastUpdatedAt,
+    period: f.project
+      ? { duration: f.project.duration, label: durationLabel(f.project.duration), status: f.project.periodStatus }
+      : null,
   };
 }
 
 export class CommandCenterService {
   constructor(private readonly repo = new CommandCenterRepository()) {}
 
-  async setupSummary(engagementId: string): Promise<EngagementSetupSummary> {
+  async setupSummary(periodId: string): Promise<EngagementSetupSummary> {
     try {
-      return toSetupSummary(engagementId, await this.repo.setupFacts(pool, engagementId));
+      return toSetupSummary(periodId, await this.repo.setupFacts(pool, periodId));
     } catch (e) {
       throw translateDbError(e);
     }

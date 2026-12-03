@@ -6,8 +6,8 @@
 export type SetupPartStatus = 'Not started' | 'In progress' | 'Complete';
 
 export type EngagementSetupSummary = {
-  engagementId: string;
-  /** LE Name of the ultimate parent (the single top-level entity), or null when there is none / several */
+  periodId: string;
+  /** the client's name from project_details (falls back to the single top-level entity's LE Name) */
   tenantName: string | null;
   entities: {
     total: number;
@@ -34,4 +34,12 @@ export type EngagementSetupSummary = {
   status: 'Not started' | 'In progress' | 'Done';
   /** latest change to either table, ISO timestamp */
   lastUpdatedAt: string | null;
+  /** the period itself, from project_details; null when the period id is unknown */
+  period: {
+    /** 2026-Q3 */
+    duration: string;
+    /** Q3 2026 */
+    label: string;
+    status: 'OPEN' | 'SOFT_CLOSED' | 'LOCKED';
+  } | null;
 };

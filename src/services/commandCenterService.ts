@@ -1,7 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { EngagementSetupSummary } from '../../shared/commandCenter';
 import { commandCenterApi } from '../api/commandCenterClient';
-import { ACTIVE_ENGAGEMENT_ID } from '../api/engagement';
 
 /**
  * Service layer for the Command Center screen. The screen asks this module for what to show;
@@ -48,21 +47,21 @@ export type SetupSummaryState = {
   error: string | null;
 };
 
-/** loads the Stage 1 summary for the active engagement once per mount */
-export function useEngagementSetupSummary(engagementId: string = ACTIVE_ENGAGEMENT_ID): SetupSummaryState {
+/** loads the Stage 1 summary for a period; reloads when the period changes */
+export function useEngagementSetupSummary(periodId: string): SetupSummaryState {
   const [state, setState] = useState<SetupSummaryState>({ summary: null, loading: true, error: null });
   useEffect(() => {
     const ctrl = new AbortController();
     setState((s) => ({ ...s, loading: true, error: null }));
     commandCenterApi
-      .getSetupSummary(engagementId, ctrl.signal)
+      .getSetupSummary(periodId, ctrl.signal)
       .then((summary) => setState({ summary, loading: false, error: null }))
       .catch((e: unknown) => {
         if (ctrl.signal.aborted) return;
         setState({ summary: null, loading: false, error: e instanceof Error ? e.message : 'Could not load engagement setup' });
       });
     return () => ctrl.abort();
-  }, [engagementId]);
+  }, [periodId]);
   return state;
 }
 

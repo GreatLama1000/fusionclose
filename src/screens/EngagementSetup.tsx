@@ -1,7 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useApp } from '../state/AppContext';
 import { ApiError, engagementSetupApi } from '../api/engagementSetupClient';
-import { ACTIVE_ENGAGEMENT_ID } from '../api/engagement';
 import type { EngagementConfigRecord, LegalEntity, LegalEntityInput, LegalEntityPatch } from '../../shared/engagementSetup';
 import { GridCol, GridHead, ROW_H, useGrid } from '../components/grid/Grid';
 import { PanelFooter, SidePanel } from '../components/SidePanel';
@@ -122,8 +121,6 @@ const LE_DATA: string[][] = [
 ];
 */
 
-/** Engagement whose legal_entity_master rows the grid loads (see src/api/engagement.ts). */
-const ENGAGEMENT_ID = ACTIVE_ENGAGEMENT_ID;
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const showPct = (n: number | null, blankZero = false) => (n === null || (blankZero && n === 0) ? '—' : `${n}%`);
@@ -245,13 +242,205 @@ function mapHeaders(header: string[]): number[] {
   });
 }
 
+type UploadIssue = { line: number; msg: string; level: 'error' | 'warn' };
+
+/** one uploaded row after the checks, in file order */
+type CheckedRow = {
+  /** position in the rows that were checked (0-based, header excluded) */
+  idx: number;
+  /** line in the file */
+  line: number;
+  /** the row in Legal Entity Master column order, tidied (currencies upper-cased, parent as LE Code …) */
+  row: string[];
+  errors: string[];
+  warnings: string[];
+};
+
 type ParsedUpload = {
   fileName: string;
   fileSize: number;
+  /** rows that passed every check, in Legal Entity Master column order */
   rows: string[][];
-  issues: { line: number; msg: string }[];
+  /** the same rows as API inputs (parent resolved to an LE Code) */
+  inputs: LegalEntityInput[];
+  /** every non-blank row, passed or not, in file order */
+  all: CheckedRow[];
+  issues: UploadIssue[];
   headerMapped: boolean;
 };
+
+/** one spreadsheet / CSV cell */
+type UploadCell = string | number | boolean | Date | null | undefined;
+
+/** Legal Entity Master column indexes used by the upload checks */
+const UP = {
+  code: 0, name: 1, parent: 2, type: 3, country: 4, direct: 5, indirect: 6, total: 7, nci: 8, consol: 9,
+  method: 10, local: 12, funct: 13, report: 14, fye: 16, gaap: 17, acq: 19, disposal: 20,
+} as const;
+const PCT_COLS: number[] = [UP.direct, UP.indirect, UP.total, UP.nci, UP.consol];
+const DATE_COLS: number[] = [UP.acq, UP.disposal];
+const REQUIRED_COLS: number[] = [UP.code, UP.name, UP.type, UP.country, UP.method, UP.local, UP.funct, UP.report, UP.fye, UP.gaap];
+const DAYS_IN_MONTH = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+
+/** "01 Jan 2024" from an Excel date (read-excel-file returns dates at UTC midnight) */
+const excelDate = (d: Date) =>
+  `${String(d.getUTCDate()).padStart(2, '0')} ${MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear()}`;
+
+/** cell -> the text the grid would show; Excel percent cells (0.8) become "80%" */
+function cellText(v: UploadCell, ci: number): string {
+  if (v === null || v === undefined) return '';
+  if (v instanceof Date) return excelDate(v);
+  if (typeof v === 'number') {
+    if (PCT_COLS.includes(ci)) return `${Number(((v > 0 && v <= 1 ? v * 100 : v)).toFixed(6))}%`;
+    return String(v);
+  }
+  return String(v).trim();
+}
+
+/** a real calendar date for "01 Jan 2024" / "2024-01-01", else null */
+function checkDate(s: string): string | null {
+  let y: number, m: number, d: number;
+  const iso = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+  const dmy = /^(\d{1,2})[\s-]+([A-Za-z]{3})[A-Za-z]*[\s-]+(\d{4})$/.exec(s);
+  if (iso) { y = +iso[1]; m = +iso[2]; d = +iso[3]; }
+  else if (dmy) { d = +dmy[1]; m = MONTHS.findIndex((x) => x.toLowerCase() === dmy[2].toLowerCase()) + 1; y = +dmy[3]; }
+  else return null;
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  if (m < 1 || dt.getUTCFullYear() !== y || dt.getUTCMonth() !== m - 1 || dt.getUTCDate() !== d) return null;
+  return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+}
+
+/** "80", "80%", "80.5 %" -> 80.5; null when blank; NaN when not a number */
+const pctValue = (s: string) => {
+  const t = blankCell(s).replace(/\s*%$/, '');
+  return t === '' ? null : /^-?\d+(\.\d+)?$/.test(t) ? Number(t) : NaN;
+};
+
+/**
+ * Check every uploaded row against the Legal Entity Master rules. Rows with an error are left out
+ * (and listed by line); warnings are listed but the row is imported. `existing` is the grid as loaded.
+ */
+function validateUpload(grid: UploadCell[][], existing: string[][]): Omit<ParsedUpload, 'fileName' | 'fileSize'> {
+  const text = grid.map((r) => r.map((c, i) => cellText(c, i)));
+  const looksHeader = text[0]?.some((h) => LE_COLS.map(norm).includes(norm(h))) ?? false;
+  const map = looksHeader ? mapHeaders(text[0]) : LE_COLS.map((_, i) => i);
+  const startLine = looksHeader ? 2 : 1;
+
+  const issues: UploadIssue[] = [];
+  const existingByCode = new Map(existing.filter((r) => blankCell(r[0])).map((r) => [blankCell(r[0]).toLowerCase(), blankCell(r[0])]));
+  const existingByName = new Map(existing.filter((r) => blankCell(r[1])).map((r) => [blankCell(r[1]).toLowerCase(), blankCell(r[0])]));
+
+  type Cand = CheckedRow;
+  const cands: Cand[] = [];
+  const seen = new Set<string>();
+
+  (looksHeader ? grid.slice(1) : grid).forEach((raw, i) => {
+    const line = i + startLine;
+    // re-read cells with their *mapped* column so percent / date handling uses the right column
+    const row = LE_COLS.map(() => '');
+    raw.forEach((v, ci) => {
+      const t = map[ci];
+      if (t >= 0 && t < LE_COLS.length) row[t] = cellText(v, t);
+    });
+    if (row.every((v) => !v)) return; // blank line
+    const errors: string[] = [];
+    const warnings: string[] = [];
+    const warn = (msg: string) => { warnings.push(msg); issues.push({ line, msg, level: 'warn' }); };
+
+    REQUIRED_COLS.forEach((ci) => { if (!blankCell(row[ci])) errors.push(`${LE_COLS[ci]} is required`); });
+
+    const code = blankCell(row[UP.code]);
+    if (code) {
+      if (code.length > 40) errors.push('LE Code must be at most 40 characters');
+      else if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(code)) errors.push(`LE Code “${code}” may only use letters, digits, “.”, “_” and “-”`);
+      if (seen.has(code.toLowerCase())) errors.push(`LE Code “${code}” appears more than once in the file`);
+      else if (existingByCode.has(code.toLowerCase())) errors.push(`LE Code “${code}” already exists in the Legal Entity Master`);
+      seen.add(code.toLowerCase());
+    }
+
+    // percentages
+    const pct: Record<number, number | null> = {};
+    PCT_COLS.forEach((ci) => {
+      const n = pctValue(row[ci]);
+      if (Number.isNaN(n)) errors.push(`${LE_COLS[ci]} “${row[ci]}” is not a number`);
+      else if (n !== null && (n < 0 || n > 100)) errors.push(`${LE_COLS[ci]} must be between 0% and 100% (got ${row[ci]})`);
+      else pct[ci] = n;
+    });
+    const direct = pct[UP.direct] ?? 0;
+    const indirect = pct[UP.indirect] ?? 0;
+    if (!Number.isNaN(pctValue(row[UP.direct])) && !Number.isNaN(pctValue(row[UP.indirect]))) {
+      if (direct + indirect > 100) errors.push(`Own. Direct + Own. Indirect is ${direct + indirect}% — it cannot exceed 100%`);
+      const total = pct[UP.total];
+      if (total !== null && total !== undefined && Math.abs(total - (direct + indirect)) > 0.0001) {
+        warn(`Own. Total ${total}% ≠ Direct + Indirect (${direct + indirect}%) — recalculated`);
+      }
+    }
+
+    // currencies
+    [UP.local, UP.funct, UP.report].forEach((ci) => {
+      const v = blankCell(row[ci]).toUpperCase();
+      if (v && !/^[A-Z]{3}$/.test(v)) errors.push(`${LE_COLS[ci]} “${row[ci]}” must be a 3-letter currency code (e.g. USD)`);
+      row[ci] = v;
+    });
+
+    // fiscal year end: "31 Dec"
+    const fye = blankCell(row[UP.fye]);
+    if (fye) {
+      const f = /^(\d{1,2})\s+([A-Za-z]{3})[A-Za-z]*$/.exec(fye);
+      const mi = f ? MONTHS.findIndex((x) => x.toLowerCase() === f[2].toLowerCase()) : -1;
+      if (!f || mi < 0 || +f[1] < 1 || +f[1] > DAYS_IN_MONTH[mi]) errors.push(`Fiscal YE “${fye}” must be a day and month, e.g. 31 Dec`);
+      else row[UP.fye] = `${f[1].padStart(2, '0')} ${MONTHS[mi]}`;
+    }
+
+    // dates
+    const iso: Record<number, string | null> = {};
+    DATE_COLS.forEach((ci) => {
+      const v = blankCell(row[ci]);
+      if (!v) { iso[ci] = null; return; }
+      const d = checkDate(v);
+      if (!d) errors.push(`${LE_COLS[ci]} “${v}” is not a valid date — use DD Mmm YYYY, e.g. 01 Jan 2024`);
+      iso[ci] = d;
+    });
+    if (iso[UP.acq] && iso[UP.disposal] && iso[UP.disposal]! < iso[UP.acq]!) {
+      errors.push('Disposal Date cannot be before Acq. Date');
+    }
+
+    cands.push({ idx: i, line, row: withDerived(row), errors, warnings });
+  });
+
+  // parents: by LE Code or LE Name, in the file or already in the master
+  const fileByCode = new Map(cands.filter((c) => blankCell(c.row[UP.code])).map((c) => [blankCell(c.row[UP.code]).toLowerCase(), c]));
+  const fileByName = new Map(cands.filter((c) => blankCell(c.row[UP.name])).map((c) => [blankCell(c.row[UP.name]).toLowerCase(), c]));
+  const parentOf = new Map<Cand, Cand | null>();
+  cands.forEach((c) => {
+    const p = blankCell(c.row[UP.parent]);
+    if (!p) return;
+    const k = p.toLowerCase();
+    const inFile = fileByCode.get(k) ?? fileByName.get(k);
+    const inMaster = existingByCode.get(k) ?? existingByName.get(k);
+    if (inFile === c) c.errors.push('an entity cannot be its own parent');
+    else if (inFile) { c.row[UP.parent] = blankCell(inFile.row[UP.code]); parentOf.set(c, inFile); }
+    else if (inMaster) c.row[UP.parent] = inMaster;
+    else c.errors.push(`Parent Entity “${p}” is not in the file or the Legal Entity Master`);
+  });
+  // a child cannot be imported without its parent: pass rejections down the tree
+  for (let changed = true; changed;) {
+    changed = false;
+    cands.forEach((c) => {
+      const p = parentOf.get(c);
+      if (p && p.errors.length && !c.errors.length) {
+        c.errors.push(`its parent “${blankCell(p.row[UP.code]) || p.row[UP.name]}” has errors`);
+        changed = true;
+      }
+    });
+  }
+
+  const ok = cands.filter((c) => !c.errors.length);
+  cands.filter((c) => c.errors.length).forEach((c) => issues.push({ line: c.line, msg: c.errors.join('; '), level: 'error' }));
+  issues.sort((a, b) => a.line - b.line || (a.level === b.level ? 0 : a.level === 'error' ? -1 : 1));
+
+  return { rows: ok.map((c) => c.row), inputs: ok.map((c) => rowToInput(c.row)), all: cands, issues, headerMapped: looksHeader };
+}
 
 const TEMPLATE_EXAMPLE = [
   'SG01', 'Singapore Operations Pte Ltd', 'US01', 'Subsidiary', 'Singapore', '100%', '', '', '',
@@ -260,11 +449,15 @@ const TEMPLATE_EXAMPLE = [
 
 function StructureUpload({
   existing,
-  onImport,
+  onReview,
   onClose,
 }: {
   existing: string[][];
-  onImport: (rows: string[][]) => void;
+  /**
+   * called with every uploaded row (passed or not) so they can be checked in the Legal Entity Master
+   * table; nothing is saved until the user saves the reviewed rows from there
+   */
+  onReview: (rows: CheckedRow[], fileName: string) => void;
   onClose: () => void;
 }) {
   const [dropActive, setDropActive] = useState(false);
@@ -273,59 +466,38 @@ function StructureUpload({
   useDismissOnClick(!!error, () => setError(null));
   const inputRef = useRef<HTMLInputElement>(null);
 
-  const existingCodes = new Set(existing.map((r) => r[0]).filter(Boolean));
+  /** CSV / TSV as text; .xlsx through read-excel-file (first sheet with an "LE Code" header, else the first sheet) */
+  const readGrid = async (file: File): Promise<UploadCell[][]> => {
+    const ext = (file.name.split('.').pop() ?? '').toLowerCase();
+    if (ext === 'xlsx') {
+      const { default: readXlsxFile } = await import('read-excel-file/browser');
+      const sheets = await readXlsxFile(file);
+      const isHeader = (r: unknown[]) => r.some((c) => norm(String(c ?? '')) === 'lecode');
+      const pick = sheets.find((s) => s.data.some((r) => isHeader(r as unknown[]))) ?? sheets[0];
+      return ((pick?.data ?? []) as UploadCell[][]).filter((r) => r.some((c) => c !== null && String(c).trim() !== ''));
+    }
+    if (ext === 'xls') throw new Error(`“${file.name}” is an old .xls workbook — save it as .xlsx or .csv and upload that.`);
+    return parseDelimited(await file.text());
+  };
 
-  const handleFile = (file: File | undefined) => {
+  const handleFile = async (file: File | undefined) => {
     if (!file) return;
     setError(null);
     setParsed(null);
-    const ext = (file.name.split('.').pop() ?? '').toLowerCase();
-    if (['xlsx', 'xls'].includes(ext)) {
-      setError(
-        `“${file.name}” is a workbook. Spreadsheet parsing is not wired up yet — save the sheet as CSV and upload that, or use the template below.`,
-      );
-      return;
-    }
-    const reader = new FileReader();
-    reader.onload = () => {
-      const grid = parseDelimited(String(reader.result ?? ''));
+    try {
+      const grid = await readGrid(file);
       if (!grid.length) { setError('That file is empty.'); return; }
+      setParsed({ fileName: file.name, fileSize: file.size, ...validateUpload(grid, existing) });
+    } catch (e) {
+      setError(e instanceof Error && e.message.startsWith('“') ? e.message : `“${file.name}” could not be read — is it a valid .xlsx or .csv file?`);
+    }
+  };
 
-      // treat the first line as a header when it names any known column
-      const looksHeader = grid[0].some((h) => LE_COLS.map(norm).includes(norm(h)));
-      const map = looksHeader ? mapHeaders(grid[0]) : LE_COLS.map((_, i) => i);
-      const body = looksHeader ? grid.slice(1) : grid;
-
-      const issues: { line: number; msg: string }[] = [];
-      const seen = new Set<string>();
-      const out: string[][] = [];
-
-      body.forEach((r, i) => {
-        const line = i + (looksHeader ? 2 : 1);
-        const row = LE_COLS.map(() => '');
-        r.forEach((v, ci) => {
-          const target = map[ci];
-          if (target >= 0 && target < LE_COLS.length) row[target] = v;
-        });
-        if (!row[0]) { issues.push({ line, msg: 'no LE Code — row skipped' }); return; }
-        if (seen.has(row[0])) { issues.push({ line, msg: `duplicate LE Code “${row[0]}” in file — row skipped` }); return; }
-        if (existingCodes.has(row[0])) { issues.push({ line, msg: `LE Code “${row[0]}” already exists — row skipped` }); return; }
-        seen.add(row[0]);
-        out.push(withDerived(row));
-      });
-
-      // a parent that is neither in the file nor already loaded leaves an orphan
-      out.forEach((row, i) => {
-        const p = row[2];
-        if (p && p !== '—' && !seen.has(p) && !existingCodes.has(p)) {
-          issues.push({ line: i + 1, msg: `parent “${p}” not found — ${row[0]} will import as a root` });
-        }
-      });
-
-      setParsed({ fileName: file.name, fileSize: file.size, rows: out, issues, headerMapped: looksHeader });
-    };
-    reader.onerror = () => setError('That file could not be read.');
-    reader.readAsText(file);
+  /** put the uploaded rows in the table for the user to check; saving happens from the table */
+  const review = () => {
+    if (!parsed?.all.length) return;
+    onReview(parsed.all, parsed.fileName);
+    onClose();
   };
 
   const downloadTemplate = () => {
@@ -343,7 +515,7 @@ function StructureUpload({
   return (
     <SidePanel
       id="upload-le-structure" title="Upload legal entity structure" onClose={onClose} width={500}
-      subtitle="Select or drag & drop your completed template — the entities are checked before they are added to the Legal Entity Master."
+      subtitle="Select or drag & drop your completed template — the rows are checked, then shown in the table for you to verify before anything is saved."
     >
           {/* drop zone */}
           <div
@@ -376,7 +548,7 @@ function StructureUpload({
               Choose a file or drag &amp; drop it here
             </div>
             <div style={{ marginTop: '4px', fontSize: '12px', color: '#9AA3BA' }}>
-              Accepted: .csv, .tsv · one row per legal entity
+              Accepted: .xlsx, .csv, .tsv · one row per legal entity
             </div>
             <button
               type="button" className="fc-btn" onClick={downloadTemplate}
@@ -387,7 +559,7 @@ function StructureUpload({
             <input
               ref={inputRef}
               type="file"
-              accept=".csv,.tsv,.txt,text/csv"
+              accept=".xlsx,.csv,.tsv,.txt,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
               hidden
               onChange={(e) => { handleFile(e.target.files?.[0]); e.target.value = ''; }}
             />
@@ -426,9 +598,16 @@ function StructureUpload({
                     <span style={{ fontWeight: 700, color: parsed.rows.length ? '#15803D' : '#B42318' }}>
                       {parsed.rows.length} entit{parsed.rows.length === 1 ? 'y' : 'ies'} ready
                     </span>
-                    {parsed.issues.length > 0 && (
-                      <span style={{ color: '#B45309', fontWeight: 700 }}> · {parsed.issues.length} issue{parsed.issues.length === 1 ? '' : 's'}</span>
-                    )}
+                    {(() => {
+                      const errs = parsed.issues.filter((x) => x.level === 'error').length;
+                      const warns = parsed.issues.length - errs;
+                      return (
+                        <>
+                          {errs > 0 && <span style={{ color: '#B42318', fontWeight: 700 }}> · {errs} row{errs === 1 ? '' : 's'} with errors</span>}
+                          {warns > 0 && <span style={{ color: '#B45309', fontWeight: 700 }}> · {warns} warning{warns === 1 ? '' : 's'}</span>}
+                        </>
+                      );
+                    })()}
                   </div>
                 </div>
                 <button
@@ -450,12 +629,17 @@ function StructureUpload({
               {parsed.issues.length > 0 && (
                 <div style={{ maxHeight: '110px', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: '3px' }}>
                   {parsed.issues.map((it, i) => (
-                    <div key={i} style={{ fontSize: '11px', color: '#B45309', lineHeight: 1.4 }}>
+                    <div key={i} style={{ fontSize: '11px', color: it.level === 'error' ? '#B42318' : '#B45309', lineHeight: 1.4 }}>
                       <b style={{ fontWeight: 700 }}>Line {it.line}</b> · {it.msg}
                     </div>
                   ))}
                 </div>
               )}
+
+              <div style={{ fontSize: '11px', color: '#65708C', lineHeight: 1.45 }}>
+                Nothing is saved yet. The rows open in the Legal Entity Master table for you to check —
+                rows with errors are shown in red and can be fixed there — then save them to the database.
+              </div>
 
               {parsed.rows.length > 0 && (
                 <div style={{ display: 'flex', flexWrap: 'wrap', gap: '5px' }}>
@@ -490,16 +674,17 @@ function StructureUpload({
             <button
               type="button"
               className="fc-h fc-btn"
-              disabled={!parsed || parsed.rows.length === 0}
-              onClick={() => { if (parsed) { onImport(parsed.rows); onClose(); } }}
+              disabled={!parsed || parsed.all.length === 0}
+              onClick={review}
+              title="Show the uploaded rows in the table to check before saving"
               style={{
                 fontSize: '12px', fontWeight: 700, padding: '9px 18px', borderRadius: '9px',
-                ...(parsed && parsed.rows.length
+                ...(parsed && parsed.all.length
                   ? { color: '#fff', background: 'linear-gradient(145deg,#3B82F6,#2563EB)', boxShadow: '2px 2px 8px rgba(37,99,235,.32)' }
                   : { color: '#B4BBCC', background: '#E9ECF3', cursor: 'not-allowed' }),
               }}
             >
-              {parsed && parsed.rows.length ? `Import ${parsed.rows.length} entit${parsed.rows.length === 1 ? 'y' : 'ies'}` : 'Import'}
+              {parsed && parsed.all.length ? `Review ${parsed.all.length} row${parsed.all.length === 1 ? '' : 's'} in the table` : 'Review'}
             </button>
           </PanelFooter>
     </SidePanel>
@@ -1168,6 +1353,8 @@ const withDerived = (r: string[]): string[] => {
 };
 
 function LegalEntityMaster() {
+  // the period picked in My Workspace (project_details.period_id)
+  const { periodId } = useApp();
   // const [data, setData] = useState<string[][]>(() => LE_DATA.map((r) => [...r]));
   const [data, setData] = useState<string[][]>([]);
   /** each row as last saved in the database, index-aligned with `data`; null = never saved (new / imported) */
@@ -1183,11 +1370,11 @@ function LegalEntityMaster() {
   }, [rowMsg]);
   const [loadState,setLoadState] = useState<{ loading: boolean; error: string | null }>({ loading: true, error: null });
 
-  // load the grid from legal_entity_master (via GET /api/v1/engagements/:id/entities)
+  // load the grid from legal_entity_master (via GET /api/v1/periods/:periodId/entities)
   useEffect(() => {
     const ctrl = new AbortController();
     engagementSetupApi
-      .listEntities(ENGAGEMENT_ID, ctrl.signal)
+      .listEntities(periodId, ctrl.signal)
       .then((list) => {
         const loaded = list.map(entityToRow);
         setData(loaded);
@@ -1202,6 +1389,10 @@ function LegalEntityMaster() {
   }, []);
 
   const [added, setAdded] = useState<number[]>([]);
+  /** rows loaded from an uploaded file, waiting for the user to check them and save (grid indexes) */
+  const [pending, setPending] = useState<number[]>([]);
+  const [pendingFile, setPendingFile] = useState<string | null>(null);
+  const [savingUpload, setSavingUpload] = useState(false);
   const [edit, setEdit] = useState<{ ri: number; ci: number } | null>(null);
   const [search, setSearch] = useState('');
   const [sel, setSel] = useState<number[]>([]);
@@ -1233,7 +1424,7 @@ function LegalEntityMaster() {
       }
       let saved: LegalEntity;
       if (!prev) {
-        saved = await engagementSetupApi.createEntity(ENGAGEMENT_ID, input);
+        saved = await engagementSetupApi.createEntity(periodId, input);
       } else {
         const before = rowToInput(prev);
         if (input.code !== before.code) throw new Error(`LE Code cannot be changed once saved (was “${before.code}”)`);
@@ -1241,7 +1432,7 @@ function LegalEntityMaster() {
         (Object.keys(input) as (keyof LegalEntityInput)[]).forEach((k) => {
           if (k !== 'code' && input[k] !== before[k]) patch[k] = input[k];
         });
-        saved = await engagementSetupApi.updateEntity(ENGAGEMENT_ID, before.code, patch as LegalEntityPatch);
+        saved = await engagementSetupApi.updateEntity(periodId, before.code, patch as LegalEntityPatch);
       }
       const fresh = entityToRow(saved);
       setData((d) => d.map((x, j) => (j === i ? fresh : x)));
@@ -1277,8 +1468,94 @@ function LegalEntityMaster() {
     // removing rows shifts every index above them, so remap rather than reset
     const shift = (idx: number) => idx - gone.filter((s) => s < idx).length;
     setAdded((a) => a.filter((idx) => !drop.has(idx)).map(shift));
+    setPending((p) => p.filter((idx) => !drop.has(idx)).map(shift));
     setSel((s) => s.filter((idx) => !drop.has(idx)).map(shift));
     setEdit(null);
+  };
+
+  /* ---- uploaded rows under review ---- */
+
+  /** the review batch, re-checked on every edit (same rules as the upload dialog) */
+  const pendingCheck = useMemo(() => {
+    if (!pending.length) return null;
+    const saved = base.filter((r): r is string[] => r !== null);
+    const res = validateUpload(pending.map((i) => data[i] ?? []), saved);
+    // map each checked row back to its grid index (a row cleared to blank is not checked at all)
+    const byIndex = new Map<number, CheckedRow>();
+    res.all.forEach((c) => byIndex.set(pending[c.idx], c));
+    const errorsAt = new Map<number, string[]>();
+    pending.forEach((gi) => {
+      const c = byIndex.get(gi);
+      const errs = c ? c.errors : ['the row is empty'];
+      if (errs.length) errorsAt.set(gi, errs);
+    });
+    // grid index of each row that would be saved, in the order of res.inputs
+    const okIndexes = res.all.filter((c) => !c.errors.length).map((c) => pending[c.idx]);
+    return { ...res, errorsAt, okIndexes };
+  }, [pending, data, base]);
+
+  /** load an uploaded file's rows into the grid, unsaved, for the user to check */
+  const reviewUpload = (rows: CheckedRow[], fileName: string) => {
+    // positions are worked out once, outside the state updaters (React may run an updater twice)
+    const start = data.length;
+    setBase((b) => [...b, ...rows.map(() => null)]);
+    setData((d) => [...d, ...rows.map((c) => c.row)]);
+    setPending((p) => [...p, ...rows.map((_, k) => start + k)]);
+    setPendingFile(fileName);
+    setSearch('');
+    g.setFilters({});
+    setSel([]);
+    setRowMsg(null);
+  };
+
+  /** throw the review batch away — nothing was saved */
+  const discardUpload = () => {
+    removeRows(pending);
+    setPendingFile(null);
+    setRowMsg({ ok: true, text: `Discarded the upload${pendingFile ? ` of ${pendingFile}` : ''} — nothing was saved.` });
+  };
+
+  /** save the checked rows through POST /entities/import (one transaction on the server) */
+  const saveUpload = async () => {
+    const check = pendingCheck;
+    if (!check || savingUpload) return;
+    if (check.errorsAt.size) {
+      setRowMsg({ ok: false, text: `Fix the ${check.errorsAt.size} row${check.errorsAt.size === 1 ? '' : 's'} shown in red before saving (or delete ${check.errorsAt.size === 1 ? 'it' : 'them'}).` });
+      return;
+    }
+    setSavingUpload(true);
+    setRowMsg(null);
+    try {
+      const result = await engagementSetupApi.importEntities(periodId, check.inputs);
+      // put each saved entity back on its grid row as a saved row
+      const savedAt = new Map<number, string[]>();
+      result.inserted.forEach((e) => {
+        const k = check.inputs.findIndex((x) => x.code === e.code);
+        if (k >= 0) savedAt.set(check.okIndexes[k], entityToRow(e));
+      });
+      setData((d) => d.map((r, i) => savedAt.get(i) ?? r));
+      setBase((b) => b.map((r, i) => savedAt.get(i) ?? r));
+      setAdded((a) => [...a, ...savedAt.keys()]);
+      const left = pending.filter((i) => !savedAt.has(i));
+      setPending(left);
+      if (!left.length) setPendingFile(null);
+
+      const n = result.inserted.length;
+      const notes = [
+        ...result.skipped.map((s) => `${s.code} not saved (${friendlyError(s.reason)})`),
+        ...result.orphaned.map((o) => `${o.code} saved at the top level — parent “${o.parentCode}” not found`),
+      ];
+      const head = `Saved ${n} entit${n === 1 ? 'y' : 'ies'} from ${pendingFile ?? 'the upload'} to the Legal Entity Master`;
+      setRowMsg(
+        notes.length
+          ? { ok: n > 0 && !result.skipped.length, text: `${head}. ${notes.join('; ')}.` }
+          : { ok: true, text: `${head}: ${result.inserted.map((e) => e.code).join(', ')}.` },
+      );
+    } catch (e) {
+      setRowMsg({ ok: false, text: `Nothing was saved — ${e instanceof Error ? friendlyError(e.message) : 'the server could not save the entities'}` });
+    } finally {
+      setSavingUpload(false);
+    }
   };
 
   /** Delete is a two-step button: the first click arms it, the second deletes */
@@ -1313,7 +1590,7 @@ function LegalEntityMaster() {
     for (const i of saved) {
       const code = codeOf(i);
       try {
-        await engagementSetupApi.deleteEntity(ENGAGEMENT_ID, code);
+        await engagementSetupApi.deleteEntity(periodId, code);
         gone.push(i);
         deleted.push(`${code} — ${blankCell(base[i]![1])}`);
       } catch (e) {
@@ -1350,10 +1627,13 @@ function LegalEntityMaster() {
   });
 
   const allChecked = g.rows.length > 0 && g.rows.every(({ i }) => sel.includes(i));
-  /** rows on screen with unsaved edits; the Action (Save) column is shown only while there are any */
+  /**
+   * rows on screen with unsaved edits; the Action (Save) column is shown only while there are any.
+   * Uploaded rows under review are saved together from the review bar, so they get no row Save.
+   */
   const dirtyRows = useMemo(
-    () => new Set(g.rows.filter(({ r, i }) => rowChanged(r, base[i] ?? null)).map(({ i }) => i)),
-    [g.rows, base],
+    () => new Set(g.rows.filter(({ r, i }) => !pending.includes(i) && rowChanged(r, base[i] ?? null)).map(({ i }) => i)),
+    [g.rows, base, pending],
   );
   const showActions = dirtyRows.size > 0 || savingRow !== null;
 
@@ -1499,6 +1779,71 @@ function LegalEntityMaster() {
         </div>
       )}
 
+      {/* uploaded rows waiting for the user to verify them and save */}
+      {pendingCheck && (
+        <div
+          role="region"
+          aria-label="Uploaded rows to review"
+          style={{
+            display: 'flex', flexDirection: 'column', gap: '7px', marginBottom: '10px', padding: '10px 12px', borderRadius: '11px',
+            background: 'rgba(245,158,11,.10)', border: '1px solid rgba(245,158,11,.42)',
+          }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+            <span style={{ flex: 1, minWidth: '240px', fontSize: '12px', color: '#7A4A06' }}>
+              <b style={{ fontWeight: 700 }}>
+                Review {pending.length} uploaded row{pending.length === 1 ? '' : 's'}
+              </b>
+              {pendingFile ? ` from ${pendingFile}` : ''} — not saved yet. Check them in the table (edit any cell), then save.
+              {pendingCheck.errorsAt.size > 0 && (
+                <span style={{ color: '#B42318', fontWeight: 700 }}>
+                  {' '}{pendingCheck.errorsAt.size} row{pendingCheck.errorsAt.size === 1 ? ' has' : 's have'} errors (red).
+                </span>
+              )}
+            </span>
+            <button
+              type="button" className="fc-h fc-btn"
+              disabled={savingUpload || pendingCheck.errorsAt.size > 0 || !pendingCheck.inputs.length}
+              onClick={saveUpload}
+              title={pendingCheck.errorsAt.size ? 'Fix or delete the rows shown in red first' : 'Save the reviewed rows to the database'}
+              style={{
+                ...CRUD_BASE,
+                ...(pendingCheck.errorsAt.size || savingUpload
+                  ? { color: '#B4BBCC', cursor: 'not-allowed' }
+                  : { color: '#fff', background: 'linear-gradient(145deg,#3B82F6,#2563EB)', boxShadow: '0 2px 8px rgba(37,99,235,.35)' }),
+              }}
+            >
+              {savingUpload
+                ? 'Saving…'
+                : `Save ${pendingCheck.inputs.length} entit${pendingCheck.inputs.length === 1 ? 'y' : 'ies'} to database`}
+            </button>
+            <button
+              type="button" className="fc-h fc-btn" disabled={savingUpload} onClick={discardUpload}
+              title="Remove the uploaded rows from the table without saving them"
+              style={{ ...CRUD_BASE, color: '#B42318' }}
+            >
+              Discard upload
+            </button>
+          </div>
+          {(pendingCheck.errorsAt.size > 0 || pendingCheck.issues.some((x) => x.level === 'warn')) && (
+            <div style={{ maxHeight: '96px', overflow: 'auto', display: 'flex', flexDirection: 'column', gap: '2px' }}>
+              {pending.map((gi) => {
+                const errs = pendingCheck.errorsAt.get(gi);
+                const c = pendingCheck.all.find((x) => pending[x.idx] === gi);
+                const warns = c?.warnings ?? [];
+                if (!errs && !warns.length) return null;
+                const code = blankCell(data[gi]?.[0]) || `row ${pending.indexOf(gi) + 1}`;
+                return (
+                  <div key={gi} style={{ fontSize: '11px', lineHeight: 1.4, color: errs ? '#B42318' : '#B45309' }}>
+                    <b style={{ fontWeight: 700 }}>{code}</b> · {(errs ?? warns).join('; ')}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
       {/* grid */}
       <div style={{ overflow: 'auto', border: '1px solid #DCE0EB', borderRadius: '12px', flex: 1, minHeight: 0 }}>
         <table style={{ borderCollapse: 'separate', borderSpacing: 0, width: 'max-content', minWidth: '100%', font: 'inherit', tableLayout: 'fixed' }}>
@@ -1521,11 +1866,14 @@ function LegalEntityMaster() {
           <tbody>
             {g.rows.map(({ r, i }) => {
               const on = sel.includes(i);
-              const isNew = added.includes(i);
-              const rowBg = on ? '#E2E8FB' : isNew ? '#EAF4EC' : '#ECEFF6';
+              const inReview = pending.includes(i);
+              const rowErrors = pendingCheck?.errorsAt.get(i);
+              const isNew = added.includes(i) || inReview;
+              // under review: red when the row has errors, amber while it waits to be saved
+              const rowBg = on ? '#E2E8FB' : rowErrors ? '#FBE7E6' : inReview ? '#FBF3E2' : isNew ? '#EAF4EC' : '#ECEFF6';
               return (
-                <tr key={i}>
-                  <td style={g.leadStyle(rowBg, { background: rowBg })}>
+                <tr key={i} title={rowErrors ? `Not ready to save — ${rowErrors.join('; ')}` : inReview ? 'Uploaded — not saved yet' : undefined}>
+                  <td style={g.leadStyle(rowBg, { background: rowBg, ...(rowErrors ? { boxShadow: 'inset 3px 0 0 #D92D20' } : inReview ? { boxShadow: 'inset 3px 0 0 #F59E0B' } : null) })}>
                     <input
                       type="checkbox"
                       checked={on}
@@ -1646,20 +1994,10 @@ function LegalEntityMaster() {
 
       {uploadOpen && (
         <StructureUpload
-          existing={data}
+          // only rows already in the database can be duplicates or parents of the uploaded ones
+          existing={base.filter((r): r is string[] => r !== null)}
           onClose={() => setUploadOpen(false)}
-          onImport={(incoming) => {
-            setBase((b) => [...b, ...incoming.map(() => null)]);
-            setData((d) => {
-              const next = [...d, ...incoming];
-              // mark the imported block so it reads as newly added
-              setAdded((a) => [...a, ...incoming.map((_, i) => d.length + i)]);
-              return next;
-            });
-            setSearch('');
-            g.setFilters({});
-            setSel([]);
-          }}
+          onReview={reviewUpload}
         />
       )}
     </section>
@@ -1796,7 +2134,7 @@ const MULTI_SEP = '; ';
 
 /** Dropdown with a checkbox per option; the value is the selected options joined by MULTI_SEP. */
 function MultiSelect({
-  value, options, loading, onChange, disabled = false,
+  value, options, loading, onChange, disabled = false, configured = [],
 }: {
   value: string;
   options: string[];
@@ -1804,16 +2142,31 @@ function MultiSelect({
   onChange: (v: string) => void;
   /** read-only: the chosen entities are shown but cannot be changed (used when editing a saved configuration) */
   disabled?: boolean;
+  /** entities that already have a saved configuration: listed, but greyed out and not selectable */
+  configured?: string[];
 }) {
   const [open, setOpen] = useState(false);
   const selected = value ? value.split(MULTI_SEP).filter(Boolean) : [];
   // keep an already-chosen name visible even if it is no longer in the master
   const all = Array.from(new Set([...selected, ...options]));
+  const isConfigured = (name: string) => configured.includes(name);
+  /** names that can still be ticked */
+  const pickable = all.filter((n) => !isConfigured(n));
+  const configuredCount = all.length - pickable.length;
 
-  const toggle = (name: string) =>
+  const toggle = (name: string) => {
+    // a configured name can be unticked (if it was picked earlier) but never ticked
+    if (isConfigured(name) && !selected.includes(name)) return;
     onChange((selected.includes(name) ? selected.filter((s) => s !== name) : [...selected, name]).join(MULTI_SEP));
+  };
 
-  const placeholder = loading ? 'Loading entities…' : all.length ? '— Select entities —' : 'No legal entities found';
+  const placeholder = loading
+    ? 'Loading entities…'
+    : !all.length
+      ? 'No legal entities found'
+      : pickable.length
+        ? '— Select entities —'
+        : 'Every entity is already configured';
 
   return (
     <div style={{ position: 'relative' }}>
@@ -1885,25 +2238,58 @@ function MultiSelect({
             </div>
           ) : (
             <>
-              <div style={{ display: 'flex', gap: '12px', padding: '4px 8px 6px', borderBottom: '1px solid #D9DEE9', marginBottom: '4px' }}>
-                <button type="button" className="fc-btn" onClick={() => onChange(all.join(MULTI_SEP))} style={{ fontSize: '10.5px', fontWeight: 700, color: '#3B5BDB' }}>Select all</button>
-                <button type="button" className="fc-btn" onClick={() => onChange('')} style={{ fontSize: '10.5px', fontWeight: 700, color: '#7A84A0' }}>Clear</button>
-              </div>
-              {all.map((name) => (
-                <label
-                  key={name}
-                  className="fc-h"
-                  style={{ display: 'flex', alignItems: 'center', gap: '9px', padding: '6px 8px', borderRadius: '7px', cursor: 'pointer', fontSize: '12px', color: '#333D55' }}
+              <div style={{ display: 'flex', alignItems: 'center', gap: '12px', padding: '4px 8px 6px', borderBottom: '1px solid #D9DEE9', marginBottom: '4px' }}>
+                <button
+                  type="button" className="fc-btn" disabled={!pickable.length}
+                  // "Select all" picks every entity that is not configured yet
+                  onClick={() => onChange(pickable.join(MULTI_SEP))}
+                  style={{ fontSize: '10.5px', fontWeight: 700, color: pickable.length ? '#3B5BDB' : '#B4BBCC' }}
                 >
-                  <input
-                    type="checkbox"
-                    checked={selected.includes(name)}
-                    onChange={() => toggle(name)}
-                    style={{ width: '14px', height: '14px', accentColor: '#3B5BDB', cursor: 'pointer' }}
-                  />
-                  <span style={{ minWidth: 0, overflowWrap: 'anywhere' }}>{name}</span>
-                </label>
-              ))}
+                  Select all
+                </button>
+                <button type="button" className="fc-btn" onClick={() => onChange('')} style={{ fontSize: '10.5px', fontWeight: 700, color: '#7A84A0' }}>Clear</button>
+                {configuredCount > 0 && (
+                  <span style={{ marginLeft: 'auto', fontSize: '10px', color: '#9AA3BA', fontStyle: 'italic' }}>
+                    {configuredCount} already configured
+                  </span>
+                )}
+              </div>
+              {all.map((name) => {
+                const done = isConfigured(name);
+                const locked = done && !selected.includes(name);
+                return (
+                  <label
+                    key={name}
+                    className={locked ? undefined : 'fc-h'}
+                    aria-disabled={locked}
+                    title={locked ? `${name} already has a saved configuration — edit it from the saved configurations table` : undefined}
+                    style={{
+                      display: 'flex', alignItems: 'center', gap: '9px', padding: '6px 8px', borderRadius: '7px', fontSize: '12px',
+                      cursor: locked ? 'not-allowed' : 'pointer', color: locked ? '#9AA3BA' : '#333D55',
+                    }}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={selected.includes(name)}
+                      disabled={locked}
+                      onChange={() => toggle(name)}
+                      style={{ width: '14px', height: '14px', accentColor: '#3B5BDB', cursor: locked ? 'not-allowed' : 'pointer' }}
+                    />
+                    <span style={{ flex: 1, minWidth: 0, overflowWrap: 'anywhere' }}>{name}</span>
+                    {done && (
+                      <span
+                        style={{
+                          flex: 'none', fontSize: '9px', fontWeight: 700, letterSpacing: '.4px', textTransform: 'uppercase',
+                          padding: '1px 6px', borderRadius: '5px', color: '#15803D',
+                          background: 'rgba(34,197,94,.12)', border: '1px solid rgba(34,197,94,.3)',
+                        }}
+                      >
+                        Configured
+                      </span>
+                    )}
+                  </label>
+                );
+              })}
             </>
           )}
         </div>
@@ -1981,7 +2367,7 @@ function SavedConfigsTable({
       <div style={{ display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap', marginBottom: '12px' }}>
         <div>
           <div style={{ fontSize: '13px', fontWeight: 700, color: '#232C42' }}>Saved engagement configurations</div>
-          <div style={{ fontSize: '11px', color: '#7A84A0' }}>One row per legal entity picked in A1 · {status}</div>
+          <div style={{ fontSize: '11px', color: '#7A84A0' }}>{status}</div>
         </div>
         <div style={{ flex: 1 }} />
         <div style={{ position: 'relative', minWidth: '200px', maxWidth: '320px', flex: 1 }}>
@@ -2096,7 +2482,7 @@ function SavedConfigsTable({
             {g.rows.length === 0 && (
               <tr>
                 <td colSpan={g.cols.length + 1} style={{ padding: '26px 12px', textAlign: 'center', fontSize: '12px', fontStyle: 'italic', color: '#9AA3BA' }}>
-                  {loading ? 'Loading…' : rows.length ? 'No configurations match your search.' : 'Nothing saved yet — pick entities in A1, fill the form and press Save.'}
+                  {loading ? 'Loading…' : rows.length ? 'No configurations match your search.' : 'Nothing saved yet add legal entities and Save.'}
                 </td>
               </tr>
             )}
@@ -2119,6 +2505,7 @@ const DEFAULT_CFG: Cfg = {
 };
 
 function EngagementConfiguration() {
+  const { periodId } = useApp();
   // 'list' = only the saved configurations (default); 'form' = the configuration form
   const [view, setView] = useState<'list' | 'form'>('list');
   // the saved configuration (LE Name) being edited, or null when creating a new one
@@ -2132,7 +2519,7 @@ function EngagementConfiguration() {
   useEffect(() => {
     const ctrl = new AbortController();
     engagementSetupApi
-      .listEntities(ENGAGEMENT_ID, ctrl.signal)
+      .listEntities(periodId, ctrl.signal)
       .then((list) => setEntityNames({ names: Array.from(new Set(list.map((e) => e.name))), loading: false }))
       .catch(() => { if (!ctrl.signal.aborted) setEntityNames({ names: [], loading: false }); });
     return () => ctrl.abort();
@@ -2150,7 +2537,7 @@ function EngagementConfiguration() {
   useEffect(() => {
     const ctrl = new AbortController();
     engagementSetupApi
-      .listConfigs(ENGAGEMENT_ID, ctrl.signal)
+      .listConfigs(periodId, ctrl.signal)
       .then((rows) => setSaved({ rows, loading: false, error: null }))
       .catch((e: unknown) => {
         if (ctrl.signal.aborted) return;
@@ -2210,6 +2597,8 @@ function EngagementConfiguration() {
   const failing = CHECKS.filter((c) => !c.ok).length;
 
   const selectedNames = (cfg.entity_name ?? '').split(MULTI_SEP).filter(Boolean);
+  /** entities of this period that already have a saved configuration — they cannot be picked again in A1 */
+  const configuredNames = useMemo(() => saved.rows.map((r) => r.entityName), [saved.rows]);
   const failedChecks = CHECKS.filter((c) => !c.ok);
   /** saving needs an entity in A1 and every configuration check passing */
   const canSave = !saving && selectedNames.length > 0 && failedChecks.length === 0;
@@ -2217,6 +2606,15 @@ function EngagementConfiguration() {
   /** one row is saved per entity picked in A1, each carrying the answers currently on screen */
   const save = async () => {
     if (!canSave) return;
+    // creating must never overwrite an existing configuration (editing one goes through the saved table)
+    const clash = editing ? [] : selectedNames.filter((n) => configuredNames.includes(n));
+    if (clash.length) {
+      setSaveMsg({
+        ok: false,
+        text: `${clash.join(', ')} already ${clash.length === 1 ? 'has a' : 'have'} saved configuration${clash.length === 1 ? '' : 's'} — remove ${clash.length === 1 ? 'it' : 'them'} from A1, or edit the saved configuration instead.`,
+      });
+      return;
+    }
     setSaving(true);
     setSaveMsg(null);
     try {
@@ -2227,7 +2625,7 @@ function EngagementConfiguration() {
         if (f.key && f.key !== 'entity_name' && v) values[f.key] = v;
       }));
       // editing updates exactly the one saved row; creating writes one row per entity picked in A1
-      const rows = await engagementSetupApi.saveConfigs(ENGAGEMENT_ID, { entityNames: editing ? [editing] : selectedNames, values });
+      const rows = await engagementSetupApi.saveConfigs(periodId, { entityNames: editing ? [editing] : selectedNames, values });
       setSaved((s) => {
         const byName = new Map(s.rows.map((r) => [r.entityName, r]));
         rows.forEach((r) => byName.set(r.entityName, r));
@@ -2271,7 +2669,7 @@ function EngagementConfiguration() {
   const closeForm = () => { setSaveMsg(null); setEditing(null); setView('list'); };
   const removeConfig = async (r: EngagementConfigRecord) => {
     try {
-      await engagementSetupApi.deleteConfig(ENGAGEMENT_ID, r.entityName);
+      await engagementSetupApi.deleteConfig(periodId, r.entityName);
       setSaved((s) => ({ ...s, rows: s.rows.filter((x) => x.entityName !== r.entityName) }));
       setFresh((f) => f.filter((n) => n !== r.entityName));
       setSaveMsg({ ok: true, text: `Deleted the configuration for ${r.entityName}.` });
@@ -2431,6 +2829,7 @@ function EngagementConfiguration() {
                           loading={entityNames.loading}
                           onChange={(v) => set(f.key!, v)}
                           disabled={editing !== null}
+                          configured={editing ? [] : configuredNames}
                         />
                       )}
                       {(f.kind === 'toggle' || f.kind === 'seg') && (
@@ -2668,7 +3067,7 @@ function EngagementConfiguration() {
 const STEPS = ['Legal Entity Master', 'Engagement Configuration'];
 
 export default function EngagementSetup() {
-  const { route } = useApp();
+  const { route, periodId } = useApp();
   const [step, setStep] = useState(0);
   void route;
 
@@ -2707,7 +3106,7 @@ export default function EngagementSetup() {
         </div>
       </div>
 
-      {step === 0 ? <LegalEntityMaster /> : <EngagementConfiguration />}
+      {step === 0 ? <LegalEntityMaster key={periodId} /> : <EngagementConfiguration key={periodId} />}
     </div>
   );
 }

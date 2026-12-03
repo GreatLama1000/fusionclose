@@ -3,6 +3,7 @@ import { AppError, badRequest, notFound } from '../errors';
 import { CommandCenterService } from '../services/commandCenterService';
 import { EngagementConfigService } from '../services/engagementConfigService';
 import { LegalEntityService } from '../services/legalEntityService';
+import { WorkspaceService } from '../services/workspaceService';
 
 /**
  * Thin HTTP adapter: parse → call a service → serialise. No business rules here.
@@ -13,6 +14,7 @@ import { LegalEntityService } from '../services/legalEntityService';
 const entities = new LegalEntityService();
 const configs = new EngagementConfigService();
 const commandCenter = new CommandCenterService();
+const workspace = new WorkspaceService();
 
 const MAX_BODY = 5 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -43,32 +45,40 @@ function send(res: ServerResponse, status: number, body?: unknown) {
 
 async function route(req: IncomingMessage, res: ServerResponse) {
   const url = new URL(req.url ?? '/', 'http://localhost');
-  const m = /^\/api\/v1\/engagements\/([^/]+)\/(entities|configs|summary)(?:\/([^/]+))?$/.exec(url.pathname);
+
+  // My Workspace: every client and its periods (not scoped to one period)
+  if (url.pathname === '/api/v1/workspace') {
+    if ((req.method ?? 'GET') === 'GET') return send(res, 200, await workspace.listTenants());
+    throw new AppError(405, 'METHOD_NOT_ALLOWED', `${req.method} is not supported here`);
+  }
+
+  // everything else is scoped to one project period: /api/v1/periods/:periodId/(entities|configs|summary)
+  const m = /^\/api\/v1\/periods\/([^/]+)\/(entities|configs|summary)(?:\/([^/]+))?$/.exec(url.pathname);
   if (!m) throw notFound('No such route');
-  const [, engagementId, resource, rawCode] = m;
-  if (!UUID.test(engagementId)) throw badRequest('Engagement id must be a UUID');
+  const [, periodId, resource, rawCode] = m;
+  if (!UUID.test(periodId)) throw badRequest('Period id must be a UUID');
   const code = rawCode ? decodeURIComponent(rawCode) : undefined;
   const method = req.method ?? 'GET';
 
   if (resource === 'summary' && !code && method === 'GET') {
-    return send(res, 200, await commandCenter.setupSummary(engagementId));
+    return send(res, 200, await commandCenter.setupSummary(periodId));
   }
   if (resource === 'configs' && !code) {
-    if (method === 'GET') return send(res, 200, await configs.list(engagementId));
-    if (method === 'PUT') return send(res, 200, await configs.save(engagementId, await readJson(req)));
+    if (method === 'GET') return send(res, 200, await configs.list(periodId));
+    if (method === 'PUT') return send(res, 200, await configs.save(periodId, await readJson(req)));
   }
   if (resource === 'configs' && code && method === 'DELETE') {
-    return void (await configs.remove(engagementId, code), send(res, 204));
+    return void (await configs.remove(periodId, code), send(res, 204));
   }
   if (resource === 'entities') {
     if (!code) {
-      if (method === 'GET') return send(res, 200, await entities.list(engagementId));
-      if (method === 'POST') return send(res, 201, await entities.create(engagementId, await readJson(req)));
+      if (method === 'GET') return send(res, 200, await entities.list(periodId));
+      if (method === 'POST') return send(res, 201, await entities.create(periodId, await readJson(req)));
     } else if (code === 'import') {
-      if (method === 'POST') return send(res, 200, await entities.importMany(engagementId, await readJson(req)));
+      if (method === 'POST') return send(res, 200, await entities.importMany(periodId, await readJson(req)));
     } else {
-      if (method === 'PATCH') return send(res, 200, await entities.update(engagementId, code, await readJson(req)));
-      if (method === 'DELETE') return void (await entities.remove(engagementId, code), send(res, 204));
+      if (method === 'PATCH') return send(res, 200, await entities.update(periodId, code, await readJson(req)));
+      if (method === 'DELETE') return void (await entities.remove(periodId, code), send(res, 204));
     }
   }
   throw new AppError(405, 'METHOD_NOT_ALLOWED', `${method} is not supported here`);

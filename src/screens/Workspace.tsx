@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import ImageSlot from '../components/ImageSlot';
 import { useApp } from '../state/AppContext';
+import { PeriodCard, TenantCard, useWorkspaceTenants } from '../services/workspaceService';
 
 /**
  * My Workspace — ported from docs/design/Fusion Close.dc.html,
@@ -10,50 +11,12 @@ import { useApp } from '../state/AppContext';
  *
  * "On My Radar" is derived from pinned instances — it is not a fixed list,
  * and the whole section is hidden when nothing is pinned.
+ *
+ * Clients and their periods come from project_details via src/services/workspaceService.ts.
  */
 
-type Period = { label: string; lock: string; note: string };
-type Tenant = {
-  key: string;
-  name: string;
-  logo: string;
-  meta: string;
-  active?: boolean;
-  periods: Period[];
-};
-
-const TENANTS: Tenant[] = [
-  {
-    key: 'clientco',
-    name: 'ClientCo Industries Group',
-    logo: 'tenant-logo-clientco',
-    meta: '30 entities · Q3 2026 open',
-    active: true,
-    periods: [
-      { label: 'Q2 2026', lock: 'Locked 24 Apr 2026', note: 'Signed · IFRS · 30 entities' },
-      { label: 'Q1 2026', lock: 'Locked 22 Jan 2026', note: 'Signed · IFRS · 29 entities' },
-      { label: 'FY 2025', lock: 'Locked 18 Mar 2026', note: 'Audited · IFRS · 29 entities' },
-      { label: 'Q3 2025', lock: 'Locked 19 Oct 2025', note: 'Signed · IFRS · 27 entities' },
-    ],
-  },
-  {
-    key: 'meridian',
-    name: 'Meridian Capital Partners',
-    logo: 'tenant-logo-meridian',
-    meta: '12 entities · Q2 2026 locked',
-    periods: [
-      { label: 'Q1 2026', lock: 'Locked 23 Jan 2026', note: 'Signed · IFRS · 12 entities' },
-      { label: 'FY 2025', lock: 'Locked 27 Feb 2026', note: 'Audited · IFRS · 11 entities' },
-    ],
-  },
-  {
-    key: 'halcyon',
-    name: 'Halcyon Foods Holding',
-    logo: 'tenant-logo-halcyon',
-    meta: '8 entities · onboarding',
-    periods: [],
-  },
-];
+type Tenant = TenantCard;
+type Period = PeriodCard;
 
 const SECTION: React.CSSProperties = {
   background: '#ECEFF6',
@@ -91,32 +54,36 @@ function Star({ on, size = 13 }: { on: boolean; size?: number }) {
 }
 
 export default function Workspace() {
-  const { navTo, wsFav, toggleWsFav, setWsArchive } = useApp();
+  const { navTo, wsFav, toggleWsFav, setWsArchive, activePeriodId, setActivePeriodId } = useApp();
   const [openT, setOpenT] = useState<Record<string, boolean>>({});
+  const { tenants, loading, error } = useWorkspaceTenants(activePeriodId);
 
   const favOn = (id: string) => wsFav[id] === true;
 
-  const openActive = () => {
+  /** work on a client's latest period: every screen then loads data for that period_id */
+  const openTenant = (t: Tenant) => {
+    if (t.currentPeriodId) setActivePeriodId(t.currentPeriodId);
     setWsArchive(null);
     navTo('command');
   };
+  /** open a closed period read-only: screens load its period_id until "Return to active period" */
   const openPeriod = (t: Tenant, p: Period) => {
-    setWsArchive({ name: t.name, period: p.label, lock: p.lock });
+    setWsArchive({ name: t.name, period: p.label, lock: p.lock, periodId: p.key });
     navTo('command');
   };
 
   /* ---- radar: pinned tenants and pinned periods (buildWsRadar) ---- */
   const radar: { id: string; name: string; sub: string; kind: string; onOpen: () => void }[] = [];
-  TENANTS.forEach((t) => {
+  tenants.forEach((t) => {
     if (favOn(t.key)) {
       radar.push({
         id: t.key, name: t.name, sub: t.meta,
         kind: t.active ? 'Active engagement' : 'Tenant',
-        onOpen: openActive,
+        onOpen: () => openTenant(t),
       });
     }
     t.periods.forEach((p) => {
-      const id = `${t.key}|${p.label}`;
+      const id = `${t.key}|${p.key}`;
       if (favOn(id)) {
         radar.push({
           id, name: `${t.name} · ${p.label}`, sub: `${p.lock} · ${p.note}`,
@@ -127,7 +94,7 @@ export default function Workspace() {
   });
 
   /* ---- cards: favourites first, then active first ---- */
-  const cards = [...TENANTS].sort((a, b) => {
+  const cards = [...tenants].sort((a, b) => {
     const fa = favOn(a.key) ? 1 : 0;
     const fb = favOn(b.key) ? 1 : 0;
     if (fa !== fb) return fb - fa;
@@ -226,6 +193,18 @@ export default function Workspace() {
         <div style={{ fontSize: '11px', fontWeight: 700, letterSpacing: '.5px', textTransform: 'uppercase', color: '#65708C', marginBottom: '14px' }}>
           Client Tenants
         </div>
+        {(loading || error || !tenants.length) && (
+          <div
+            role={error ? 'alert' : 'status'}
+            style={{ padding: '18px 4px', fontSize: '12px', fontWeight: error ? 700 : 400, color: error ? '#B42318' : '#7A84A0', fontStyle: error ? 'normal' : 'italic' }}
+          >
+            {loading
+              ? 'Loading clients…'
+              : error
+                ? `Could not load clients — ${error}`
+                : 'No clients yet — start one with New Project.'}
+          </div>
+        )}
         <div
           style={{
             display: 'grid',
@@ -240,7 +219,7 @@ export default function Workspace() {
             const exp = openT[t.key] === true && t.periods.length > 0;
             const periods = [...t.periods].sort(
               (a, b) =>
-                (favOn(`${t.key}|${b.label}`) ? 1 : 0) - (favOn(`${t.key}|${a.label}`) ? 1 : 0),
+                (favOn(`${t.key}|${b.key}`) ? 1 : 0) - (favOn(`${t.key}|${a.key}`) ? 1 : 0),
             );
             return (
               <div
@@ -283,23 +262,36 @@ export default function Workspace() {
                   <div style={{ flex: 1, minWidth: 0 }}>
                     <div style={{ fontSize: '13px', fontWeight: 700, color: '#232C42' }}>{t.name}</div>
                     <div style={{ fontSize: '11px', color: '#65708C', marginTop: '2px' }}>{t.meta}</div>
-                    <div
-                      style={{
-                        fontSize: '10px',
-                        fontWeight: 700,
-                        letterSpacing: '.6px',
-                        textTransform: 'uppercase',
-                        color: t.active ? '#4055C8' : '#7A84A0',
-                        marginTop: '5px',
-                      }}
-                    >
-                      {t.active ? '● Active' : 'Switch ›'}
-                    </div>
+                    {t.active ? (
+                      <div
+                        style={{
+                          fontSize: '10px', fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase',
+                          color: '#4055C8', marginTop: '5px',
+                        }}
+                      >
+                        ● Active
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        className="fc-h fc-btn"
+                        disabled={!t.currentPeriodId}
+                        onClick={() => openTenant(t)}
+                        title={t.currentPeriodId ? `Work on ${t.name}'s latest period` : 'This client has no periods yet'}
+                        style={{
+                          display: 'block', fontSize: '10px', fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase',
+                          color: t.currentPeriodId ? '#3B5BDB' : '#9AA3BA', marginTop: '5px',
+                          cursor: t.currentPeriodId ? 'pointer' : 'default',
+                        }}
+                      >
+                        Switch ›
+                      </button>
+                    )}
                     {t.active && (
                       <button
                         type="button"
                         className="fc-btn"
-                        onClick={openActive}
+                        onClick={() => openTenant(t)}
                         style={{ fontSize: '11.5px', fontWeight: 700, color: '#3B5BDB', marginTop: '6px' }}
                       >
                         Open Command Center ›
@@ -361,11 +353,11 @@ export default function Workspace() {
                   {exp && (
                     <div style={{ display: 'flex', flexDirection: 'column', gap: '6px', marginTop: '9px' }}>
                       {periods.map((p) => {
-                        const pid = `${t.key}|${p.label}`;
+                        const pid = `${t.key}|${p.key}`;
                         const pf = favOn(pid);
                         return (
                           <div
-                            key={p.label}
+                            key={p.key}
                             style={{
                               display: 'flex', alignItems: 'center', gap: '10px',
                               padding: '8px 10px', borderRadius: '10px',
