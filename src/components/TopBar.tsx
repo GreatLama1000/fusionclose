@@ -41,12 +41,14 @@ const CRUMB_LINK: React.CSSProperties = {
 };
 
 export default function TopBar() {
-  const { route, navStack, navTo, navToStack, users, currentUser, setCurrentUserEmail, comments, setComments, railOpen, setRailOpen } = useApp();
+  const { route, navStack, navTo, navToStack, currentUser, logout, comments, setComments, railOpen, setRailOpen } = useApp();
   const [openMenu, setOpenMenu] = useState<'bell' | 'presence' | 'account' | null>(null);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const crumbRef = useRef<HTMLElement>(null);
 
   const cmtMine = openForMe(comments);
+  // Only the signed-in account is shown in the top bar — no hardcoded demo roster.
+  const online = [currentUser];
 
   // chain = [...navStack, route], 'home' forced first, de-duped keeping the
   // LAST occurrence of each route (design logic, lines 10485–10490).
@@ -85,6 +87,28 @@ export default function TopBar() {
 
   const close = () => setOpenMenu(null);
   const toggle = (m: typeof openMenu) => setOpenMenu((c) => (c === m ? null : m));
+
+  // Close the open menu on a press anywhere outside it (or Escape). A document listener is used
+  // rather than a full-screen overlay: the header's backdrop-filter makes `position: fixed`
+  // children cover only the header strip, so an overlay never sees clicks on the page below.
+  useEffect(() => {
+    if (!openMenu) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as Element | null;
+      // inside a menu wrapper (its trigger or its panel) the wrapper's own handlers decide
+      if (t?.closest?.(`[data-topbar-menu="${openMenu}"]`)) return;
+      // pressing another menu's trigger switches menus through its own toggle
+      if (t?.closest?.('[data-topbar-menu]')) return;
+      setOpenMenu(null);
+    };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setOpenMenu(null); };
+    document.addEventListener('pointerdown', onDown, true);
+    document.addEventListener('keydown', onKey);
+    return () => {
+      document.removeEventListener('pointerdown', onDown, true);
+      document.removeEventListener('keydown', onKey);
+    };
+  }, [openMenu]);
 
   return (
     <>
@@ -161,7 +185,7 @@ export default function TopBar() {
         </div>
 
         {/* Bell */}
-        <div style={{ position: 'relative' }}>
+        <div style={{ position: 'relative' }} data-topbar-menu="bell">
           <IconButton onClick={() => toggle('bell')} label="Notifications">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#414B62" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
               <path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9" />
@@ -183,7 +207,8 @@ export default function TopBar() {
           {openMenu === 'bell' && <BellPanel onClose={close} onNavigate={navTo} />}
         </div>
 
-        {/* Comments */}
+        {/* Comments — the rail closes itself on an outside click; this wrapper marks the toggle */}
+        <span data-comments-toggle style={{ display: 'contents' }}>
         <IconButton
           label="Comments"
           title="Comments — right-click anything (text, table cell, figure) to add one"
@@ -207,9 +232,10 @@ export default function TopBar() {
             </span>
           )}
         </IconButton>
+        </span>
 
         {/* Presence */}
-        <div style={{ position: 'relative' }}>
+        <div style={{ position: 'relative' }} data-topbar-menu="presence">
           <button
             onClick={() => toggle('presence')}
             className="fc-h fc-btn"
@@ -228,7 +254,7 @@ export default function TopBar() {
             title="Who is in this engagement right now"
           >
             <span className="flex items-center -space-x-1.5">
-              {users.slice(0, 4).map((u) => (
+              {online.map((u) => (
                 <span
                   key={u.email}
                   className="w-7 h-7 rounded-full ring-2 ring-surface-card grid place-items-center text-[10px] font-bold text-white"
@@ -241,19 +267,19 @@ export default function TopBar() {
             </span>
             <span className="flex items-center gap-1.5 text-[11px] font-bold text-ink-700">
               <span className="w-1.5 h-1.5 rounded-full bg-good ring-2 ring-good/20" />
-              {users.length}
+              {online.length}
             </span>
           </button>
           {openMenu === 'presence' && (
-            <Popover onClose={close} width="w-[308px]">
+            <Popover width="w-[308px]">
               <div className="flex items-center gap-2 mb-2">
                 <span className="flex-1 text-[12.5px] font-bold text-ink-900">Active in this engagement</span>
                 <span className="text-[10px] font-bold text-good bg-good/10 px-2 py-0.5 rounded">
-                  {users.length} online
+                  {online.length} online
                 </span>
               </div>
               <ul className="space-y-1">
-                {users.map((u) => (
+                {online.map((u) => (
                   <li key={u.email} className="flex items-center gap-2.5 p-2 rounded-xl hover:bg-brand-500/8">
                     <span
                       className="w-7 h-7 rounded-full grid place-items-center text-[10px] font-bold text-white"
@@ -277,11 +303,11 @@ export default function TopBar() {
         </div>
 
         {/* Account */}
-        <div className="relative">
+        <div className="relative" data-topbar-menu="account">
           <button
             onClick={() => toggle('account')}
             className="flex items-center gap-2 h-[38px] pl-1 pr-3.5 rounded-full bg-white/60 border border-surface-line shadow-neu-in-sm"
-            title="Switch signed-in user"
+            title="Account"
           >
             <span
               className="w-8 h-8 rounded-full grid place-items-center text-[10.5px] font-bold text-white"
@@ -296,40 +322,35 @@ export default function TopBar() {
             <Icon path="M6 9l6 6 6-6" size={11} strokeWidth={2.4} className="text-ink-400" />
           </button>
           {openMenu === 'account' && (
-            <Popover onClose={close} width="w-[274px]">
+            <Popover width="w-[274px]">
               <div className="pb-2 border-b border-surface-line/60 text-[10.5px] font-bold tracking-[1.2px] uppercase text-ink-400">
                 Signed in as
               </div>
-              <ul className="pt-2 space-y-0.5">
-                {users.map((u) => (
-                  <li key={u.email}>
-                    <button
-                      onClick={() => { setCurrentUserEmail(u.email); close(); }}
-                      className="w-full flex items-center gap-2.5 p-2 rounded-xl hover:bg-brand-500/8"
-                    >
-                      <span
-                        className="w-7 h-7 rounded-full grid place-items-center text-[10.5px] font-bold text-white"
-                        style={{ backgroundColor: u.color }}
-                      >
-                        {u.initials}
-                      </span>
-                      <span className="flex-1 text-left">
-                        <span className="block text-[12.5px] font-bold text-ink-900">{u.name}</span>
-                        <span className="block text-[10.5px] italic text-ink-400">{u.role}</span>
-                      </span>
-                      <span className="w-3 text-[11px] font-bold text-brand-accent">
-                        {u.email === currentUser.email ? '✓' : ''}
-                      </span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
+              <div className="pt-2 flex items-center gap-2.5 p-2">
+                <span
+                  className="w-7 h-7 rounded-full grid place-items-center text-[10.5px] font-bold text-white"
+                  style={{ backgroundColor: currentUser.color }}
+                >
+                  {currentUser.initials}
+                </span>
+                <span className="flex-1 text-left">
+                  <span className="block text-[12.5px] font-bold text-ink-900">{currentUser.name}</span>
+                  <span className="block text-[10.5px] italic text-ink-400">{currentUser.role}</span>
+                </span>
+              </div>
               <button
                 onClick={() => { navTo('intake'); close(); }}
                 className="mt-2 pt-2.5 w-full flex items-center gap-2 border-t border-surface-line/60 text-[11.5px] font-bold text-brand-accent"
               >
                 <Icon path="M12 5v14M5 12h14" size={12} strokeWidth={2.6} />
                 New Project
+              </button>
+              <button
+                onClick={() => { close(); logout(); }}
+                className="mt-1 pt-2.5 w-full flex items-center gap-2 border-t border-surface-line/60 text-[11.5px] font-bold text-danger"
+              >
+                <Icon path="M14 7V4H5v16h9v-3M10 12h11M18 9l3 3-3 3" size={12} strokeWidth={2.2} />
+                Sign out
               </button>
             </Popover>
           )}
@@ -515,7 +536,6 @@ function BellPanel({ onClose, onNavigate }: { onClose: () => void; onNavigate: (
 
   return (
     <>
-      <div style={{ position: 'fixed', inset: 0, zIndex: 25 }} onClick={onClose} />
       <div
         style={{
           position: 'absolute',
@@ -664,14 +684,14 @@ function BellPanel({ onClose, onNavigate }: { onClose: () => void; onNavigate: (
   );
 }
 
-function Popover({ children, onClose, width }: { children: React.ReactNode; onClose: () => void; width: string }) {
+/** dropdown panel under a top-bar button; an outside press closes it (TopBar's document listener) */
+function Popover({ children, width }: { children: React.ReactNode; width: string }) {
   return (
-    <>
-      <div className="fixed inset-0 z-30" onClick={onClose} />
-      <div className={`absolute right-0 top-[46px] z-40 ${width} p-3 rounded-2xl bg-surface-card shadow-neu border border-surface-line/60 animate-fcFade`}>
-        {children}
-      </div>
-    </>
+    <div
+      className={`absolute right-0 top-[46px] z-40 ${width} p-3 rounded-2xl bg-surface-card shadow-neu border border-surface-line/60 animate-fcFade`}
+    >
+      {children}
+    </div>
   );
 }
 
