@@ -4,7 +4,7 @@ import type { Queryable } from '../db/pool';
 /** Data layer for `legal_entity_master`. SQL only — no validation or business rules (see services/). */
 
 type Row = {
-  id: string; period_id: string; le_code: string; le_name: string; parent_code: string | null;
+  id: string; period_id: string; le_code: string; le_name: string; registration_id: string | null; parent_code: string | null;
   entity_type: string; country: string; ownership_direct_pct: string; ownership_indirect_pct: string;
   ownership_total_pct: string; nci_pct: string | null; consolidation_pct: string | null;
   consolidation_method: string; consolidation_structure: string | null; local_currency: string;
@@ -20,6 +20,7 @@ const toEntity = (r: Row): LegalEntity => ({
   periodId: r.period_id,
   code: r.le_code,
   name: r.le_name,
+  registrationId: r.registration_id,
   parentCode: r.parent_code,
   entityType: r.entity_type,
   country: r.country,
@@ -47,6 +48,7 @@ const toEntity = (r: Row): LegalEntity => ({
 const COLUMNS = {
   code: 'le_code',
   name: 'le_name',
+  registrationId: 'registration_id',
   parentCode: 'parent_code',
   entityType: 'entity_type',
   country: 'country',

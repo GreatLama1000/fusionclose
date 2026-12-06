@@ -1,7 +1,7 @@
 import type { WorkspacePeriod, WorkspaceTenant } from '../../shared/workspace';
 import { pool } from '../db/pool';
-import { translateDbError } from '../errors';
-import { ProjectPeriodRow, WorkspaceRepository } from '../repositories/workspaceRepository';
+import { notFound, translateDbError } from '../errors';
+import { LogoFile, ProjectPeriodRow, WorkspaceRepository } from '../repositories/workspaceRepository';
 
 /**
  * Business logic for My Workspace. Reads client periods through WorkspaceRepository and shapes
@@ -25,6 +25,10 @@ export function durationLabel(duration: string): string {
   }
   return duration;
 }
+
+/** URL of a period's stored logo; the fingerprint makes the URL change whenever the logo does */
+export const logoUrl = (periodId: string, hash: string | null) =>
+  hash ? `/api/v1/periods/${encodeURIComponent(periodId)}/logo?v=${hash}` : null;
 
 function toPeriod(r: ProjectPeriodRow): WorkspacePeriod {
   return {
@@ -59,6 +63,8 @@ export function toTenants(rows: ProjectPeriodRow[]): WorkspaceTenant[] {
       reportingFramework: latest.reportingFramework,
       presentationCurrency: latest.presentationCurrency,
       fiscalYearEnd: latest.fiscalYearEnd,
+      // the client's logo as stored on its latest period
+      logoUrl: logoUrl(latest.periodId, latest.logoHash),
       current: toPeriod(latest),
       closedPeriods: earlier.filter((p) => p.periodStatus === 'LOCKED').map(toPeriod),
     };
@@ -71,6 +77,17 @@ export class WorkspaceService {
   async listTenants(): Promise<WorkspaceTenant[]> {
     try {
       return toTenants(await this.repo.listProjectPeriods(pool));
+    } catch (e) {
+      throw translateDbError(e);
+    }
+  }
+
+  /** the logo stored for a period's client */
+  async getLogo(periodId: string): Promise<LogoFile> {
+    try {
+      const logo = await this.repo.getLogo(pool, periodId);
+      if (!logo) throw notFound('This period has no logo');
+      return logo;
     } catch (e) {
       throw translateDbError(e);
     }

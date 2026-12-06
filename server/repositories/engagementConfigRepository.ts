@@ -7,11 +7,12 @@ import type { Queryable } from '../db/pool';
  */
 
 type Row = {
-  period_id: string; le_name: string; config: EngagementConfigValues; version: number;
+  config_id: string; period_id: string; le_name: string; config: EngagementConfigValues; version: number;
   created_at: Date; updated_at: Date;
 };
 
 const toRecord = (r: Row): EngagementConfigRecord => ({
+  configId: r.config_id,
   periodId: r.period_id,
   entityName: r.le_name,
   values: r.config,
@@ -38,14 +39,28 @@ export class EngagementConfigRepository {
     return (rowCount ?? 0) > 0;
   }
 
-  /** Insert the row for this entity, or replace its answers (and bump `version`) if it already exists. */
-  async upsert(db: Queryable, periodId: string, leName: string, values: EngagementConfigValues): Promise<EngagementConfigRecord> {
+  /**
+   * Replace the answers of this entity's row (bumping `version`, keeping its config_id), or insert a new
+   * row whose config_id is `<leCode>_config<next number>`. Update first, so editing never draws a number
+   * from the sequence. Run inside a transaction.
+   */
+  async upsert(db: Queryable, periodId: string, leName: string, leCode: string, values: EngagementConfigValues): Promise<EngagementConfigRecord> {
+    const json = JSON.stringify(values);
+    const updated = await db.query<Row>(
+      `UPDATE engagement_config
+          SET config = $3, version = version + 1, updated_at = now()
+        WHERE period_id = $1 AND le_name = $2
+        RETURNING *`,
+      [periodId, leName, json],
+    );
+    if (updated.rows[0]) return toRecord(updated.rows[0]);
+
     const { rows } = await db.query<Row>(
-      `INSERT INTO engagement_config (period_id, le_name, config) VALUES ($1, $2, $3)
-       ON CONFLICT (period_id, le_name) DO UPDATE
-         SET config = EXCLUDED.config, version = engagement_config.version + 1, updated_at = now()
+      `WITH n AS (SELECT nextval('engagement_config_seq') AS v)
+       INSERT INTO engagement_config (period_id, le_name, config, config_id)
+       SELECT $1, $2, $3, $4 || '_config' || lpad(n.v::text, greatest(4, length(n.v::text)), '0') FROM n
        RETURNING *`,
-      [periodId, leName, JSON.stringify(values)],
+      [periodId, leName, json, leCode],
     );
     return toRecord(rows[0]);
   }

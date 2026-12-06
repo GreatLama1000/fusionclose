@@ -5,6 +5,28 @@
 
 export type SetupPartStatus = 'Not started' | 'In progress' | 'Complete';
 
+/** Stage 2 (Financial Data Layer): trial balances filed for the period, from trial_balance_master */
+export type TrialBalanceStageSummary = {
+  /** active entities (not deconsolidated) that have at least one trial balance */
+  entitiesWithTb: number;
+  /** active entities of the period — the ones expected to submit */
+  activeEntities: number;
+  /** trial balances filed (any entity, any TB period) */
+  tbCount: number;
+  /** trial balances whose lines do not net to nil */
+  outOfBalance: number;
+  /** distinct TB periods filed, oldest first, e.g. ['2026-07', '2026-08'] */
+  tbPeriods: string[];
+  /** the most recent TB period filed */
+  latestTbPeriod: { key: string; label: string } | null;
+  /** latest upload, ISO timestamp */
+  lastUploadedAt: string | null;
+  /** entities with a TB / active entities, 0–100 */
+  coveragePct: number;
+  /** Complete once every active entity has a TB and none is out of balance */
+  status: SetupPartStatus;
+};
+
 export type EngagementSetupSummary = {
   periodId: string;
   /** the client's name from project_details (falls back to the single top-level entity's LE Name) */
@@ -41,5 +63,9 @@ export type EngagementSetupSummary = {
     /** Q3 2026 */
     label: string;
     status: 'OPEN' | 'SOFT_CLOSED' | 'LOCKED';
+    /** URL of the client logo stored in project_details; null when none is stored */
+    logoUrl: string | null;
   } | null;
+  /** Stage 2: the period's trial balances */
+  trialBalances: TrialBalanceStageSummary;
 };

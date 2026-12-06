@@ -3,6 +3,7 @@ import { AppError, badRequest, notFound } from '../errors';
 import { CommandCenterService } from '../services/commandCenterService';
 import { EngagementConfigService } from '../services/engagementConfigService';
 import { LegalEntityService } from '../services/legalEntityService';
+import { TrialBalanceService } from '../services/trialBalanceService';
 import { WorkspaceService } from '../services/workspaceService';
 
 /**
@@ -15,6 +16,7 @@ const entities = new LegalEntityService();
 const configs = new EngagementConfigService();
 const commandCenter = new CommandCenterService();
 const workspace = new WorkspaceService();
+const trialBalances = new TrialBalanceService();
 
 const MAX_BODY = 5 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -53,13 +55,42 @@ async function route(req: IncomingMessage, res: ServerResponse) {
   }
 
   // everything else is scoped to one project period: /api/v1/periods/:periodId/(entities|configs|summary)
-  const m = /^\/api\/v1\/periods\/([^/]+)\/(entities|configs|summary)(?:\/([^/]+))?$/.exec(url.pathname);
+  const m = /^\/api\/v1\/periods\/([^/]+)\/(entities|configs|summary|logo|trial-balances)(?:\/([^/]+))?$/.exec(url.pathname);
   if (!m) throw notFound('No such route');
   const [, periodId, resource, rawCode] = m;
   if (!UUID.test(periodId)) throw badRequest('Period id must be a UUID');
   const code = rawCode ? decodeURIComponent(rawCode) : undefined;
   const method = req.method ?? 'GET';
 
+  if (resource === 'logo' && !code && method === 'GET') {
+    const logo = await workspace.getLogo(periodId);
+    res.writeHead(200, {
+      'Content-Type': logo.mime,
+      'Content-Length': logo.data.length,
+      // the URL carries a fingerprint of the image, so a cached copy is never stale
+      'Cache-Control': 'private, max-age=86400',
+      'X-Content-Type-Options': 'nosniff',
+      // an SVG opened directly in a tab must not run anything
+      'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+    });
+    res.end(logo.data);
+    return;
+  }
+  // trial balance master: GET list (?leCode=&tbPeriod=&include=lines), PUT create-or-replace, GET / DELETE one by tb id
+  if (resource === 'trial-balances') {
+    if (!code) {
+      if (method === 'GET') {
+        return send(res, 200, await trialBalances.list(periodId, {
+          leCode: url.searchParams.get('leCode') ?? undefined,
+          tbPeriod: url.searchParams.get('tbPeriod') ?? undefined,
+        }, url.searchParams.get('include') === 'lines'));
+      }
+      if (method === 'PUT') return send(res, 200, await trialBalances.save(periodId, await readJson(req)));
+    } else {
+      if (method === 'GET') return send(res, 200, await trialBalances.get(periodId, code));
+      if (method === 'DELETE') return void (await trialBalances.remove(periodId, code), send(res, 204));
+    }
+  }
   if (resource === 'summary' && !code && method === 'GET') {
     return send(res, 200, await commandCenter.setupSummary(periodId));
   }

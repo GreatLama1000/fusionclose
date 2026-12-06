@@ -69,13 +69,15 @@ export class EngagementConfigService {
     const { entityNames, values } = parseInput(body);
     try {
       return await withTransaction(async (tx) => {
-        const known = new Set((await this.entities.list(tx, periodId)).map((e) => e.name));
-        const unknown = entityNames.filter((n) => !known.has(n));
+        // LE Name -> LE Code (the code goes into a new row's config_id); first entity wins if a name repeats
+        const codeByName = new Map<string, string>();
+        (await this.entities.list(tx, periodId)).forEach((e) => { if (!codeByName.has(e.name)) codeByName.set(e.name, e.code); });
+        const unknown = entityNames.filter((n) => !codeByName.has(n));
         if (unknown.length) throw badRequest(`Not in the Legal Entity Master: ${unknown.join(', ')}`);
 
         const saved: EngagementConfigRecord[] = [];
         for (const name of entityNames) {
-          saved.push(await this.repo.upsert(tx, periodId, name, { ...values, entity_name: name }));
+          saved.push(await this.repo.upsert(tx, periodId, name, codeByName.get(name)!, { ...values, entity_name: name }));
         }
         return saved;
       });

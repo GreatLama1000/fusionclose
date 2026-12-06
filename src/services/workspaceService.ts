@@ -14,8 +14,10 @@ export type PeriodCard = { key: string; label: string; lock: string; note: strin
 export type TenantCard = {
   key: string;
   name: string;
-  /** ImageSlot id for the client logo */
+  /** ImageSlot id — the placeholder shown when no logo is stored */
   logo: string;
+  /** the client logo stored in project_details, or null */
+  logoUrl: string | null;
   /** e.g. "8 entities · Q3 2026 open" */
   meta: string;
   /** period_id of the client's latest period — selected by "Switch" / "Open Command Center" */
@@ -64,6 +66,7 @@ export function toTenantCards(tenants: WorkspaceTenant[], activePeriodId: string
     key: t.tenantId,
     name: t.tenantName,
     logo: logoKey(t.tenantName),
+    logoUrl: t.logoUrl,
     meta: tenantMeta(t),
     currentPeriodId: t.current?.periodId ?? null,
     active: t.current?.periodId === activePeriodId,

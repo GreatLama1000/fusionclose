@@ -90,6 +90,42 @@ export function setupRows(s: EngagementSetupSummary): SetupRowView[] {
   ];
 }
 
+/* ------------------------- financial data layer stage ------------------------- */
+
+export type TbStageView = {
+  /** "2 / 7" — active entities with a trial balance out of active entities */
+  submitted: string;
+  /** value for the card's Trial Balance row, e.g. "2 / 7 · 1 unbalanced" */
+  rowValue: string;
+  tone: SetupRowView['tone'];
+  /** "29% of entities loaded" */
+  footLeft: string;
+  /** 0–100 for the progress bar */
+  pct: number;
+  status: EngagementSetupSummary['trialBalances']['status'];
+  /** hover text: TB periods and the last upload */
+  detail: string;
+};
+
+/** what the Command Center shows for Stage 2's trial balances */
+export function tbStageView(s: EngagementSetupSummary): TbStageView {
+  const t = s.trialBalances;
+  const submitted = `${t.entitiesWithTb} / ${t.activeEntities}`;
+  const unbalanced = t.outOfBalance ? ` · ${t.outOfBalance} unbalanced` : '';
+  const tone: SetupRowView['tone'] = t.outOfBalance ? 'bad' : t.status === 'Complete' ? 'good' : t.tbCount ? 'warn' : 'idle';
+  const periods = t.tbPeriods.length ? `TB periods: ${t.tbPeriods.join(', ')}` : 'No trial balances uploaded yet';
+  const when = t.lastUploadedAt ? ` · last upload ${new Date(t.lastUploadedAt).toLocaleString()}` : '';
+  return {
+    submitted,
+    rowValue: `${submitted}${unbalanced}`,
+    tone,
+    footLeft: t.tbCount ? `${t.coveragePct}% of entities loaded` : 'No trial balances yet',
+    pct: t.coveragePct,
+    status: t.status,
+    detail: `${periods}${when}`,
+  };
+}
+
 /** "8 entities" for the tenant card; active count is called out when some are deconsolidated */
 export function entityCountLabel(s: EngagementSetupSummary): string {
   const { total, active } = s.entities;
