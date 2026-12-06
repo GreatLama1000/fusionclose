@@ -30,6 +30,8 @@ export type WorkspaceTenant = {
   reportingFramework: string | null;
   presentationCurrency: string | null;
   fiscalYearEnd: string | null;
+  /** URL of the client logo stored in project_details; null when none is stored */
+  logoUrl: string | null;
   /** the latest period, whatever its status */
   current: WorkspacePeriod | null;
   /** earlier periods that are locked, newest first */

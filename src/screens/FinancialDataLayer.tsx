@@ -1,5 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { useApp } from '../state/AppContext';
+import type { TrialBalance } from '../../shared/trialBalance';
+import { trialBalanceApi } from '../api/trialBalanceClient';
 import { useTbUploads, TbUploads, TbUploadModal, TbStatusButton, TbSettingsPanel } from '../components/TbUpload';
 import { JournalEntriesTab, useJournal } from './journal/JournalEntries';
 import { Clip, GridCol, GridHead, useGrid } from '../components/grid/Grid';
@@ -67,41 +69,62 @@ const PRIMARY_BTN: React.CSSProperties = {
 
 /* =========================== trial balance =========================== */
 
-const TB_ACCOUNTS: [string, string, string, string, number][] = [
-  ['UK01', '1010', 'Cash at bank', 'Treasury', 6204000],
-  ['UK01', '1210', 'Trade receivables — third party', 'Sales', 9876000],
-  ['UK01', '1500', 'Property, plant & equipment', 'Operations', 18420000],
-  ['UK01', '5010', 'Cost of sales', 'Operations', 42600000],
-  ['UK01', '6010', 'Operating expenses', 'Corporate', 15900000],
-  ['UK01', '2010', 'Trade payables', 'Procurement', -12580000],
-  ['UK01', '2500', 'Bank borrowings', 'Treasury', -14200000],
-  ['UK01', '3000', 'Share capital', 'Corporate', -5000000],
-  ['UK01', '3100', 'Retained earnings b/f', 'Corporate', -3320000],
-  ['UK01', '4010', 'Revenue — goods', 'Sales', -57900000],
-];
+/* The grid is built from the selected project period's trial balances in trial_balance_master
+   (GET /api/v1/periods/:periodId/trial-balances?include=lines). */
 
-const TB_MONTHS = [
-  { key: '2026-07', label: "Jul '26", q: 'Q3 2026', fy: 'FY 2026', f: 0.9 },
-  { key: '2026-08', label: "Aug '26", q: 'Q3 2026', fy: 'FY 2026', f: 0.95 },
-  { key: '2026-09', label: "Sep '26", q: 'Q3 2026', fy: 'FY 2026', f: 1.0 },
-];
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
-/** last account is the plug, so every period column sums to nil */
-const monthNet = (ai: number, mi: number) => {
-  const f = TB_MONTHS[mi].f;
-  if (ai < TB_ACCOUNTS.length - 1) return Math.round(TB_ACCOUNTS[ai][4] * f);
-  let s = 0;
-  for (let k = 0; k < TB_ACCOUNTS.length - 1; k++) s += Math.round(TB_ACCOUNTS[k][4] * f);
-  return -s;
-};
+/** one TB period as a column: its label, the quarter and year it rolls up into, and a sort key */
+type TbPeriodCol = { key: string; label: string; q: string; fy: string; sort: string };
+
+/** 2026-07 → Jul '26 (Q3 2026, FY 2026); 2026-Q3 → Q3 2026; 2026-H1 → H1 2026; FY2026 → FY 2026 */
+function periodMeta(p: string): TbPeriodCol {
+  let m: RegExpExecArray | null;
+  if ((m = /^(\d{4})-(\d{2})$/.exec(p))) {
+    const y = Number(m[1]); const mo = Number(m[2]);
+    return { key: p, label: `${MON[mo - 1]} '${m[1].slice(2)}`, q: `Q${Math.ceil(mo / 3)} ${y}`, fy: `FY ${y}`, sort: `${p}-1` };
+  }
+  if ((m = /^(\d{4})-Q([1-4])$/.exec(p))) {
+    const label = `Q${m[2]} ${m[1]}`;
+    return { key: p, label, q: label, fy: `FY ${m[1]}`, sort: `${m[1]}-${String(Number(m[2]) * 3).padStart(2, '0')}-2` };
+  }
+  if ((m = /^(\d{4})-H([12])$/.exec(p))) {
+    const label = `H${m[2]} ${m[1]}`;
+    return { key: p, label, q: label, fy: `FY ${m[1]}`, sort: `${m[1]}-${m[2] === '1' ? '06' : '12'}-3` };
+  }
+  if ((m = /^FY(\d{4})$/.exec(p))) {
+    const label = `FY ${m[1]}`;
+    return { key: p, label, q: label, fy: label, sort: `${m[1]}-12-4` };
+  }
+  return { key: p, label: p, q: p, fy: p, sort: p };
+}
+
+/**
+ * "6 entities · 60 account lines · monthly TBs Jul '26–Sep '26" — what the grid holds for the one project
+ * period: its columns are the TB periods filed inside it (e.g. the three months of Q3 2026), not separate projects.
+ */
+function tbCounter(entities: number, lines: number, cols: TbPeriodCol[]): string {
+  if (!cols.length) return 'No trial balances';
+  const allMonths = cols.every((c) => /^\d{4}-\d{2}$/.test(c.key));
+  const span = cols.length === 1 ? cols[0].label : `${cols[0].label}–${cols[cols.length - 1].label}`;
+  const kind = allMonths ? `monthly TB${cols.length === 1 ? '' : 's'}` : `TB period${cols.length === 1 ? '' : 's'}`;
+  return `${entities} entit${entities === 1 ? 'y' : 'ies'} · ${lines} account line${lines === 1 ? '' : 's'} · ${kind} ${span}`;
+}
 
 const fmtNet = (n: number) =>
-  n === 0 ? '—' : n < 0 ? `(${Math.abs(n).toLocaleString('en-US')})` : n.toLocaleString('en-US');
+  n === 0 ? '—' : n < 0
+    ? `(${Math.abs(n).toLocaleString('en-US', { maximumFractionDigits: 2 })})`
+    : n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+/** sums of cent amounts, kept to the cent */
+const cents = (n: number) => Math.round(n * 100) / 100;
 
 type Gran = 'monthly' | 'quarterly' | 'annually' | 'custom';
 
 /** one trial-balance account, its value per period bucket and its total */
 type TbRow = { key: string; head: [string, string, string, string]; vals: number[]; rowTot: number };
+
+/** period columns are always shown newest first, whatever column order the table has remembered */
+const isPeriodCol = (key: string) => key.startsWith('b:');
 
 function TrialBalanceTab({
   onOpenFsli,
@@ -122,40 +145,78 @@ function TrialBalanceTab({
   const [full, setFull] = useState(false);
   const [valOpen, setValOpen] = useState(false);
 
+  /* ---- the selected period's trial balances, reloaded after every upload ---- */
+  const { periodId } = useApp();
+  const [tbState, setTbState] = useState<{ tbs: TrialBalance[]; loading: boolean; error: string | null }>({ tbs: [], loading: true, error: null });
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setTbState((s) => ({ ...s, loading: true, error: null }));
+    trialBalanceApi
+      .listWithLines(periodId, ctrl.signal)
+      .then((tbs) => setTbState({ tbs, loading: false, error: null }))
+      .catch((e: unknown) => {
+        if (ctrl.signal.aborted) return;
+        setTbState({ tbs: [], loading: false, error: e instanceof Error ? e.message : 'Could not load trial balances' });
+      });
+    return () => ctrl.abort();
+  }, [periodId, up.savedTick]);
+  const { tbs } = tbState;
+
+  /** the TB periods present, oldest first (the custom-range picker and counter); the grid shows them newest first */
+  const months = useMemo(
+    () => [...new Set(tbs.map((t) => t.tbPeriod))].map(periodMeta).sort((a, b) => a.sort.localeCompare(b.sort)),
+    [tbs],
+  );
+  /** account rows: entity + LCOA + business unit, with the amount filed for each TB period */
+  const accounts = useMemo(() => {
+    const byKey = new Map<string, { key: string; head: [string, string, string, string]; at: Record<string, number> }>();
+    tbs.forEach((t) => t.lines.forEach((l) => {
+      const key = `${t.leCode}|${l.lcoa}|${l.bu ?? ''}`;
+      const row = byKey.get(key) ?? { key, head: [t.leCode, l.lcoa, l.description ?? '', l.bu ?? ''], at: {} };
+      if (!row.head[2] && l.description) row.head[2] = l.description;
+      row.at[t.tbPeriod] = cents((row.at[t.tbPeriod] ?? 0) + l.amount);
+      byKey.set(key, row);
+    }));
+    return [...byKey.values()].sort((a, b) => a.head[0].localeCompare(b.head[0]) || a.head[1].localeCompare(b.head[1], undefined, { numeric: true }));
+  }, [tbs]);
+
+  const last = Math.max(0, months.length - 1);
   const buckets = useMemo(() => {
     if (gran === 'quarterly' || gran === 'annually') {
       const field = gran === 'quarterly' ? 'q' : 'fy';
       const map: Record<string, { label: string; months: number[] }> = {};
-      TB_MONTHS.forEach((m, mi) => {
-        const k = m[field as 'q' | 'fy'];
+      months.forEach((m, mi) => {
+        const k = m[field];
         (map[k] = map[k] ?? { label: k, months: [] }).months.push(mi);
       });
-      return Object.values(map);
+      return Object.values(map).reverse(); // newest first
     }
-    if (gran === 'custom') {
-      const fi = Math.min(custFrom, custTo);
-      const ti = Math.max(custFrom, custTo);
-      const months: number[] = [];
-      for (let i = fi; i <= ti; i++) months.push(i);
-      return [{ label: `Custom · ${TB_MONTHS[fi].label}–${TB_MONTHS[ti].label}`, months }];
+    if (gran === 'custom' && months.length) {
+      const fi = Math.min(custFrom, custTo, last);
+      const ti = Math.min(Math.max(custFrom, custTo), last);
+      const sel: number[] = [];
+      for (let i = fi; i <= ti; i++) sel.push(i);
+      return [{ label: `Custom · ${months[fi].label}–${months[ti].label}`, months: sel }];
     }
-    return TB_MONTHS.map((m, mi) => ({ label: m.label, months: [mi] }));
-  }, [gran, custFrom, custTo]);
+    return months.map((m, mi) => ({ label: m.label, months: [mi] })).reverse(); // newest first
+  }, [gran, custFrom, custTo, months, last]);
 
   const showTotal = buckets.length > 1;
   const bucketTotals = buckets.map(() => 0);
   let grand = 0;
-  const rows: TbRow[] = TB_ACCOUNTS.map((a, ai) => {
+  const rows: TbRow[] = accounts.map((a) => {
     const vals = buckets.map((b, bi) => {
-      const v = b.months.reduce((s, mi) => s + monthNet(ai, mi), 0);
-      bucketTotals[bi] += v;
+      const v = cents(b.months.reduce((s, mi) => s + (a.at[months[mi].key] ?? 0), 0));
+      bucketTotals[bi] = cents(bucketTotals[bi] + v);
       return v;
     });
-    const rowTot = vals.reduce((x, y) => x + y, 0);
-    grand += rowTot;
-    return { key: `${a[0]}|${a[1]}|${ai}`, head: [a[0], a[1], a[2], a[3]], vals, rowTot };
+    const rowTot = cents(vals.reduce((x, y) => x + y, 0));
+    grand = cents(grand + rowTot);
+    return { key: a.key, head: a.head, vals, rowTot };
   });
   const balanced = bucketTotals.every((t) => t === 0);
+  const offBalance = tbs.filter((t) => !t.isBalanced);
+  const entityCount = new Set(tbs.map((t) => t.leCode)).size;
 
   /* stable keys — the period buckets change with the granularity */
   const gridCols = useMemo<GridCol[]>(() => [
@@ -167,21 +228,63 @@ function TrialBalanceTab({
     ...(showTotal ? [{ key: 'total', label: 'Total', w: 140, align: 'right' as const, num: true }] : []),
   ], [buckets, showTotal]);
   const bIdx: Record<string, number> = Object.fromEntries(buckets.map((b, i) => [`b:${b.label}`, i]));
-  const g = useGrid<TbRow>('fdl-tb', gridCols, rows, (r, k) => {
+  const g = useGrid<TbRow>('fdl-tb2', gridCols, rows, (r, k) => {
     if (k === 'le') return r.head[0];
     if (k === 'lcoa') return r.head[1];
     if (k === 'desc') return r.head[2];
     if (k === 'bu') return r.head[3];
     if (k === 'total') return r.rowTot;
     return bIdx[k] !== undefined ? r.vals[bIdx[k]] : '';
-  }, { defFreeze: 'le', rowKey: (r) => r.key });
-  const footOf = (k: string) => (k === 'total' ? grand : bIdx[k] !== undefined ? bucketTotals[bIdx[k]] : null);
+  }, {
+    defFreeze: 'le', rowKey: (r) => r.key,
+    // each legal entity's accounts stay together (and sort among themselves) so each can carry a subtotal
+    groupOf: (r) => r.head[0], sortWithinGroups: true,
+    screenOrdered: isPeriodCol,
+  });
+  /**
+   * Debit and credit totals of a set of account rows for one column — a month / quarter / fiscal-year bucket
+   * (whatever the granularity filter shows) or the Total column; null for the text columns.
+   */
+  const drCrOf = (list: TbRow[], k: string): { dr: number; cr: number; net: number } | null => {
+    if (k !== 'total' && bIdx[k] === undefined) return null;
+    let dr = 0;
+    let cr = 0;
+    list.forEach((x) => {
+      const v = k === 'total' ? x.rowTot : x.vals[bIdx[k]];
+      if (v > 0) dr += v; else cr -= v;
+    });
+    return { dr: cents(dr), cr: cents(cr), net: cents(dr - cr) };
+  };
+  const amt = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+  /**
+   * a subtotal / total cell: a dash when debits equal credits (the column ties); otherwise Dr and Cr plus
+   * the difference, so an out-of-balance column shows what is off
+   */
+  const drCrCell = (t: { dr: number; cr: number; net: number }) => (t.net === 0 ? (
+    <span title={`Dr ${amt(t.dr)} = Cr ${amt(t.cr)}`}>—</span>
+  ) : (
+    <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '1px', lineHeight: 1.3, padding: '5px 0' }}>
+      <span>Dr {amt(t.dr)}</span>
+      <span>Cr ({amt(t.cr)})</span>
+      <span>Net {fmtNet(t.net)}</span>
+    </span>
+  ));
 
   const checks = [
-    { ok: balanced, text: balanced ? 'Debits equal credits — both sides tie out.' : 'Debits do not equal credits.' },
-    { ok: balanced, text: 'Net Amount column sums to nil across the trial balance.' },
+    {
+      ok: tbs.length > 0,
+      text: tbs.length
+        ? `${tbs.length} trial balance${tbs.length === 1 ? '' : 's'} loaded for ${entityCount} entit${entityCount === 1 ? 'y' : 'ies'}.`
+        : 'No trial balances uploaded for this period yet.',
+    },
+    {
+      ok: tbs.length > 0 && !offBalance.length,
+      text: offBalance.length
+        ? `Debits do not equal credits in ${offBalance.map((t) => `${t.leCode} ${periodMeta(t.tbPeriod).label}`).join(', ')}.`
+        : 'Debits equal credits in every trial balance.',
+    },
+    { ok: balanced, text: balanced ? 'Net Amount column sums to nil across the trial balance.' : 'Net Amount column does not sum to nil.' },
     { ok: unmapped === 0, text: unmapped > 0 ? `${unmapped} account${unmapped === 1 ? '' : 's'} await FSLI mapping.` : 'All accounts mapped to a Financial Statement Line Item.' },
-    { ok: true, text: 'Period Q3 2026 is open for posting.' },
   ];
   const issues = checks.filter((c) => !c.ok).length;
 
@@ -304,7 +407,7 @@ function TrialBalanceTab({
                         onChange={(e) => setter(Number(e.target.value))}
                         style={{ ...INSET, height: '32px', borderRadius: '8px', fontSize: '12px', padding: '0 9px', boxShadow: 'none' }}
                       >
-                        {TB_MONTHS.map((m, i) => <option key={m.key} value={i}>{m.label}</option>)}
+                        {months.map((m, i) => <option key={m.key} value={i}>{m.label}</option>)}
                       </select>
                     </label>
                   ))}
@@ -321,7 +424,12 @@ function TrialBalanceTab({
         </div>
 
         <div style={{ flex: 1 }} />
-        <span style={{ fontSize: '11px', color: '#9AA3BA' }}>{TB_ACCOUNTS.length} accounts</span>
+        <span
+          style={{ fontSize: '11px', color: '#9AA3BA' }}
+          title="Account lines across the period's trial balances; TBs are filed per entity for each month (or quarter / year) inside the project period"
+        >
+          {tbState.loading ? 'Loading…' : tbCounter(entityCount, accounts.length, months)}
+        </span>
         <button
           type="button" className="fc-h fc-btn" onClick={() => setFull((v) => !v)}
           title={full ? 'Exit full screen' : 'View table full screen'}
@@ -360,43 +468,90 @@ function TrialBalanceTab({
       )}
 
       <div style={{ overflow: 'auto', border: '1px solid #DCE0EB', borderRadius: '12px', flex: 1, minHeight: 0 }}>
+        {(tbState.loading || tbState.error || !tbs.length) ? (
+          <div
+            role={tbState.error ? 'alert' : 'status'}
+            style={{ padding: '40px 20px', textAlign: 'center', fontSize: '12.5px', color: tbState.error ? '#B42318' : '#7A84A0', fontWeight: tbState.error ? 700 : 400 }}
+          >
+            {tbState.loading
+              ? 'Loading trial balances…'
+              : tbState.error
+                ? `Could not load trial balances — ${tbState.error}`
+                : (
+                  <>
+                    <div style={{ fontSize: '13.5px', fontWeight: 700, color: '#232C42', marginBottom: '4px' }}>No trial balances for this period yet</div>
+                    Use <b>Upload TB</b> to add one file per TB period — each entity in the file is saved as its own trial balance.
+                  </>
+                )}
+          </div>
+        ) : (
         <table style={{ borderCollapse: 'separate', borderSpacing: 0, width: 'max-content', minWidth: '100%', font: 'inherit', tableLayout: 'fixed' }}>
           <thead>
             <GridHead g={g} />
           </thead>
           <tbody>
-            {g.rows.map((r) => (
-              <tr key={r.key}>
-                {g.cols.map((c) => {
-                  const bg = '#ECEFF6';
-                  if (c.key === 'le') return <td key={c.key} style={g.td(c, bg, { fontWeight: 700, color: '#232C42', fontSize: '10.5px' })}><Clip g={g} rk={r.key} ck={c.key}>{r.head[0]}</Clip></td>;
-                  if (c.key === 'lcoa') return <td key={c.key} style={g.td(c, bg, { color: '#333D55', fontWeight: 600, fontSize: '10.5px' })}><Clip g={g} rk={r.key} ck={c.key}>{r.head[1]}</Clip></td>;
-                  if (c.key === 'desc' || c.key === 'bu') {
-                    return <td key={c.key} style={g.td(c, bg, { color: '#65708C', fontSize: '10.5px' })}><Clip g={g} rk={r.key} ck={c.key}>{r.head[c.key === 'desc' ? 2 : 3]}</Clip></td>;
-                  }
-                  const v = c.key === 'total' ? r.rowTot : r.vals[bIdx[c.key]];
-                  return (
-                    <td key={c.key} style={g.td(c, bg, { fontSize: '10.5px', fontVariantNumeric: 'tabular-nums', fontWeight: c.key === 'total' ? 700 : 400, color: v < 0 ? '#B42318' : c.key === 'total' ? '#232C42' : '#333D55' })}>
-                      {fmtNet(v)}
-                    </td>
-                  );
-                })}
-              </tr>
-            ))}
+            {g.rows.flatMap((r, ri) => {
+              const line = (
+                <tr key={r.key}>
+                  {g.cols.map((c) => {
+                    const bg = '#ECEFF6';
+                    if (c.key === 'le') return <td key={c.key} style={g.td(c, bg, { fontWeight: 700, color: '#232C42', fontSize: '10.5px' })}><Clip g={g} rk={r.key} ck={c.key}>{r.head[0]}</Clip></td>;
+                    if (c.key === 'lcoa') return <td key={c.key} style={g.td(c, bg, { color: '#333D55', fontWeight: 600, fontSize: '10.5px' })}><Clip g={g} rk={r.key} ck={c.key}>{r.head[1]}</Clip></td>;
+                    if (c.key === 'desc' || c.key === 'bu') {
+                      return <td key={c.key} style={g.td(c, bg, { color: '#65708C', fontSize: '10.5px' })}><Clip g={g} rk={r.key} ck={c.key}>{r.head[c.key === 'desc' ? 2 : 3]}</Clip></td>;
+                    }
+                    const v = c.key === 'total' ? r.rowTot : r.vals[bIdx[c.key]];
+                    return (
+                      <td key={c.key} style={g.td(c, bg, { fontSize: '10.5px', fontVariantNumeric: 'tabular-nums', fontWeight: c.key === 'total' ? 700 : 400, color: v < 0 ? '#B42318' : c.key === 'total' ? '#232C42' : '#333D55' })}>
+                        {fmtNet(v)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+              // the last row of a legal entity is followed by that entity's subtotal
+              const le = r.head[0];
+              if (g.rows[ri + 1]?.head[0] === le) return [line];
+              const mine = g.rows.filter((x) => x.head[0] === le);
+              const subtotal = (
+                <tr key={`sub:${le}`}>
+                  {g.cols.map((c, i) => {
+                    // the entity's debit / credit totals for this month, quarter or fiscal year
+                    const t = drCrOf(mine, c.key);
+                    return (
+                      <td
+                        key={c.key}
+                        style={g.td(c, '#E4E8F0', {
+                          height: 'auto', background: '#E4E8F0', borderTop: '1px solid #CBD2E0', borderBottom: '2px solid #CBD2E0',
+                          fontSize: '10.5px', fontWeight: 700, fontVariantNumeric: 'tabular-nums',
+                          // debits and credits that tie are green, anything left over is red (as in the Total row)
+                          color: t === null ? '#232C42' : t.net === 0 ? '#15803D' : '#B42318',
+                        })}
+                      >
+                        {t === null ? (i === 0 ? `Subtotal · ${le}` : '') : drCrCell(t)}
+                      </td>
+                    );
+                  })}
+                </tr>
+              );
+              return [line, subtotal];
+            })}
           </tbody>
           <tfoot>
             <tr>
               {g.cols.map((c, i) => {
-                const t = footOf(c.key);
+                // every entity shown: debit / credit totals per month, quarter or fiscal year
+                const t = drCrOf(g.rows, c.key);
                 return (
-                  <td key={c.key} style={g.td(c, '#E4E8F0', { position: 'sticky', bottom: 0, zIndex: g.freeze && i <= g.cols.findIndex((x) => x.key === g.freeze) ? 4 : 3, background: '#E4E8F0', borderTop: '2px solid #CBD2E0', fontSize: '10.5px', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: t === null ? '#232C42' : t === 0 ? '#15803D' : '#B42318' })}>
-                    {t === null ? (i === 0 ? 'Total' : '') : fmtNet(t)}
+                  <td key={c.key} style={g.td(c, '#E4E8F0', { height: 'auto', position: 'sticky', bottom: 0, zIndex: g.freeze && i <= g.cols.findIndex((x) => x.key === g.freeze) ? 4 : 3, background: '#E4E8F0', borderTop: '2px solid #CBD2E0', fontSize: '10.5px', fontWeight: 700, fontVariantNumeric: 'tabular-nums', color: t === null ? '#232C42' : t.net === 0 ? '#15803D' : '#B42318' })}>
+                    {t === null ? (i === 0 ? 'Total' : '') : drCrCell(t)}
                   </td>
                 );
               })}
             </tr>
           </tfoot>
         </table>
+        )}
       </div>
     </section>
   );
@@ -1111,7 +1266,9 @@ export default function FinancialDataLayer() {
   const [tab, setTab] = useState<'tb' | 'je' | 'fsli'>('tb');
   const [map, setMap] = useState<Record<string, string[]>>(DEFAULT_MAP);
   const [fsliLayout, setFsliLayout] = useState<FsliLayout>(FSLI_LAYOUT0);
-  const tbUp = useTbUploads();
+  const { periodId, currentUser } = useApp();
+  // uploads are saved to the selected project period; the queue lives here so it outlives the tab
+  const tbUp = useTbUploads(periodId, currentUser.name);
   const journal = useJournal();
 
   const mappedCount = new Set(Object.values(map).flat()).size;

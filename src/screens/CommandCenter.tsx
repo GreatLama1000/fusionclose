@@ -1,8 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import ImageSlot from '../components/ImageSlot';
+import ClientLogo from '../components/ClientLogo';
+import { logoKey } from '../services/workspaceService';
 import { useApp } from '../state/AppContext';
 import {
-  entityCountLabel, setupRows, SetupRowView, SetupSummaryState, useEngagementSetupSummary, useWelcomeMessage,
+  entityCountLabel, setupRows, SetupRowView, SetupSummaryState, tbStageView, useEngagementSetupSummary, useWelcomeMessage,
 } from '../services/commandCenterService';
 import { RouteKey } from '../routes';
 
@@ -604,6 +605,48 @@ function TileCard({ t, badge, onClick }: { t: Omit<Tile, 'badge'>; badge: string
 const ROW_DOT: Record<SetupRowView['tone'], string> = { good: '#16A34A', warn: '#F59E0B', idle: '#9AA3BA', bad: '#EF4444' };
 
 /** Engagement Setup card: STAGES[0] is the layout; status, rows and progress come from the summary */
+/**
+ * Financial Data Layer card: STAGES[1] is the layout; the Trial Balance row, progress and badge come from
+ * the period's trial balances. FSLI Mapping and Journal Entries have no tables yet and keep the design text.
+ */
+function tbStage({ summary, loading }: SetupSummaryState): Stage {
+  const base = STAGES[1];
+  if (!summary) {
+    return {
+      ...base,
+      rows: base.rows.map((r, i) => (i === 0 ? { ...r, dot: '#9AA3BA', value: loading ? '…' : '—', valueColor: '#7A84A0', valueBold: false } : r)),
+      bar: { ...base.bar, width: '0%' },
+      footLeft: loading ? 'Loading…' : 'Unavailable',
+      footLeftStyle: { fontSize: '10.5px', fontWeight: 700, color: '#65708C' },
+    };
+  }
+  const v = tbStageView(summary);
+  const colour = v.tone === 'bad' ? '#B91C1C' : v.tone === 'good' ? '#15803D' : v.tone === 'warn' ? '#B45309' : '#7A84A0';
+  const rows = base.rows.map((r, i) => (i === 0
+    ? { ...r, dot: ROW_DOT[v.tone], value: v.rowValue, valueColor: colour, valueBold: v.tone !== 'idle' }
+    : r));
+  if (v.status === 'Not started') {
+    return {
+      ...base,
+      bg: '#ECEFF6', border: '1px solid rgba(154,163,186,.35)', hoverBorder: 'rgba(154,163,186,.7)',
+      leds: [{ color: DIM }, { color: DIM }, { color: DIM }],
+      badge: { text: 'Not started', color: '#65708C', bg: 'rgba(154,163,186,.16)', border: '1px solid rgba(154,163,186,.35)' },
+      rows,
+      bar: { width: '0%', background: '#9AA3BA' },
+      footLeft: v.footLeft,
+      footLeftStyle: { fontSize: '10.5px', fontWeight: 700, color: '#65708C' },
+      footRight: 'Upload TB ›',
+      footRightColor: '#3B5BDB',
+    };
+  }
+  return {
+    ...base,
+    rows,
+    bar: { ...base.bar, width: `${v.pct}%` },
+    footLeft: v.footLeft,
+  };
+}
+
 function setupStage({ summary, loading, error }: SetupSummaryState): Stage {
   const base = STAGES[0];
   if (!summary) {
@@ -665,7 +708,10 @@ export default function CommandCenter() {
   const welcome = useWelcomeMessage(currentUser.name);
   // Stage 1 for the selected period (the archived one while it is open read-only)
   const setup = useEngagementSetupSummary(periodId);
-  const stages = useMemo(() => [setupStage(setup), ...STAGES.slice(1)], [setup]);
+  const stages = useMemo(() => [setupStage(setup), tbStage(setup), ...STAGES.slice(2)], [setup]);
+  // "TB submitted 2 / 7" — active entities of the selected period with a trial balance
+  const tbView = setup.summary ? tbStageView(setup.summary) : null;
+  const tbChipDot = !tbView ? '#9AA3BA' : tbView.tone === 'bad' ? '#EF4444' : tbView.tone === 'good' ? '#16A34A' : tbView.tone === 'warn' ? '#F59E0B' : '#9AA3BA';
   const tenantName = setup.summary?.tenantName ?? (setup.loading ? 'Loading…' : 'Unknown client');
   const entityLabel = setup.summary ? entityCountLabel(setup.summary) : '—';
   // "Q3 2026 open" / "Q2 2026 locked" for the selected period
@@ -729,13 +775,13 @@ export default function CommandCenter() {
             {welcome}
           </h1>
 
-          {/* archive chips — static grey, no live counts (design lines 1000–1003) */}
+          {/* archive chips — grey (design lines 1000–1003); TB submitted is the archived period's own count */}
           {archived ? (
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: '10px' }}>
               <div style={CHIP}>
                 <span style={{ flex: 'none', width: '8px', height: '8px', borderRadius: '50%', background: '#7A84A0' }} />
-                <span style={CHIP_TEXT}>
-                  TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>30 / 30</b>
+                <span style={CHIP_TEXT} title={tbView?.detail}>
+                  TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>{tbView?.submitted ?? '—'}</b>
                 </span>
               </div>
               <div style={CHIP}>
@@ -761,13 +807,13 @@ export default function CommandCenter() {
                   width: '8px',
                   height: '8px',
                   borderRadius: '50%',
-                  background: '#16A34A',
-                  boxShadow: '0 0 7px #16A34A',
+                  background: tbChipDot,
+                  boxShadow: `0 0 7px ${tbChipDot}`,
                   animation: 'fcPulse 2.4s ease-in-out infinite',
                 }}
               />
-              <span style={CHIP_TEXT}>
-                TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>28 / 30</b>
+              <span style={CHIP_TEXT} title={tbView?.detail}>
+                TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>{tbView?.submitted ?? '—'}</b>
               </span>
             </div>
 
@@ -847,7 +893,12 @@ export default function CommandCenter() {
               boxShadow: 'inset 2px 2px 6px rgba(166,175,195,.45),inset -2px -2px 6px rgba(255,255,255,.9)',
             }}
           >
-            <ImageSlot id="tenant-logo-clientco" placeholder="Client logo" fit="contain" />
+            <ClientLogo
+              url={setup.summary?.period?.logoUrl}
+              name={tenantName}
+              slotId={logoKey(tenantName)}
+              placeholder="Client logo"
+            />
           </div>
           <div>
             <div style={{ fontSize: '10px', fontWeight: 700, letterSpacing: '1.2px', textTransform: 'uppercase', color: '#7A84A0' }}>

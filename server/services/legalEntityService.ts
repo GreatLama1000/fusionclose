@@ -47,6 +47,7 @@ function parseInput(body: unknown): LegalEntityInput {
   const input: LegalEntityInput = {
     code: str(body, 'code', true, 40)!,
     name: str(body, 'name', true)!,
+    registrationId: str(body, 'registrationId', false, 50),
     parentCode: str(body, 'parentCode', false, 40),
     entityType: str(body, 'entityType', true)!,
     country: str(body, 'country', true)!,
@@ -70,7 +71,7 @@ function parseInput(body: unknown): LegalEntityInput {
 }
 
 const PATCHABLE: (keyof LegalEntityInput)[] = [
-  'name', 'parentCode', 'entityType', 'country', 'ownershipDirectPct', 'ownershipIndirectPct', 'nciPct',
+  'name', 'registrationId', 'parentCode', 'entityType', 'country', 'ownershipDirectPct', 'ownershipIndirectPct', 'nciPct',
   'consolidationPct', 'consolidationMethod', 'consolidationStructure', 'localCurrency', 'functionalCurrency',
   'reportingCurrency', 'classification', 'fiscalYearEnd', 'primaryGaap', 'secondaryGaap', 'acquisitionDate',
   'disposalDate',
@@ -147,9 +148,16 @@ export class LegalEntityService {
       const gone = await this.repo.delete(pool, periodId, code);
       if (!gone) throw notFound(`Entity “${code}” not found`);
     } catch (e) {
+      const constraint = (e as { constraint?: string } | null)?.constraint;
       const err = translateDbError(e);
-      // the self-referencing parent FK fires when subsidiaries still point here
-      if (err.code === 'CONFLICT') throw conflict(`“${code}” still has subsidiaries — remove or re-parent them first`);
+      if (err.code === 'CONFLICT') {
+        // trial balances are filed against the entity
+        if (constraint === 'trial_balance_master_entity_fk') {
+          throw conflict(`“${code}” has trial balances in this period — delete them first`);
+        }
+        // the self-referencing parent FK fires when subsidiaries still point here
+        throw conflict(`“${code}” still has subsidiaries — remove or re-parent them first`);
+      }
       throw err;
     }
   }

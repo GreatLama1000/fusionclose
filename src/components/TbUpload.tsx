@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PanelFooter, SidePanel } from './SidePanel';
+import { trialBalanceApi } from '../api/trialBalanceClient';
+import { ParsedTbFile, parseTbFile, TB_TEMPLATE_CSV } from '../services/tbFileParser';
 
 /**
  * Trial-balance ingestion — the "Upload TB" flow on the Financial Data Layer.
@@ -10,16 +12,16 @@ import { PanelFooter, SidePanel } from './SidePanel';
  *
  *  - several TBs dropped at once, each tagged to a reporting period — read from
  *    the file name where it says one ("TB_Q3_2026.xlsx", "UK01 Jul-26.csv")
- *  - each runs a pipeline: upload → validate → map to COA → ready, with a
- *    progress bar for the transfer and a stage track for the processing
+ *  - each runs a pipeline: upload → validate (the file is read and every row checked,
+ *    src/services/tbFileParser.ts) → save (one trial balance per legal entity, through
+ *    the trial balance API into trial_balance_master) → ready
  *  - a status button in the toolbar shows the batch's progress while the panel
  *    is closed, and opens the activity list
  *  - the cadence (ingestion frequency and due day) lives under the settings
  *    button and decides which periods a TB can be filed against
  *
- * There is no ingestion service behind this build, so the transfer and the
- * processing stages are timed on the client. CSV files are genuinely read:
- * their rows are counted and the amount column is checked to net to nil.
+ * The transfer itself is timed on the client (the file is already local); reading and
+ * saving are real.
  */
 
 /* ============================== model ============================== */
@@ -36,6 +38,9 @@ export type TbJob = {
   name: string;
   size: number;
   ext: string;
+  /** the project period (project_details.period_id) the file was dropped into — where its TBs are saved */
+  periodId: string;
+  /** the TB period, as shown: "Jul '26", "Q3 2026", "H1 2026", "FY 2026" */
   period: string;
   stage: TbStage;
   /** 0–100 for the transfer, then for the stage in hand */
@@ -49,6 +54,7 @@ export type TbJob = {
   addedAt: number;
 };
 
+/** .xls is recognised only to explain that it must be re-saved as .xlsx / .csv */
 const ACCEPT = ['xlsx', 'xls', 'csv'];
 const MAX_BYTES = 500 * 1024 * 1024;
 
@@ -109,111 +115,140 @@ export const detectPeriod = (name: string, f: TbFreq): string => {
 export const fmtBytes = (n: number) =>
   n >= 1048576 ? `${(n / 1048576).toFixed(n >= 10485760 ? 0 : 1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
 
-/** a CSV trial balance, actually read: data rows, and whether the amounts net to nil */
-const inspectCsv = async (file: File): Promise<string[]> => {
-  try {
-    const text = await file.text();
-    const lines = text.split(/\r?\n/).filter((l) => l.trim());
-    if (lines.length < 2) return ['No data rows found under the header.'];
-    const split = (l: string) => l.split(/,(?=(?:[^"]*"[^"]*")*[^"]*$)/).map((c) => c.replace(/^"|"$/g, '').trim());
-    const head = split(lines[0]).map((c) => c.toLowerCase());
-    let col = head.findIndex((c) => /net|amount|balance|value/.test(c));
-    const rows = lines.slice(1).map(split);
-    if (col < 0) {
-      // fall back to the right-most column that is numeric throughout
-      for (let c = head.length - 1; c >= 0 && col < 0; c--) {
-        if (rows.every((r) => r[c] !== undefined && !Number.isNaN(Number(r[c].replace(/[(),\s]/g, ''))))) col = c;
-      }
-    }
-    const notes = [`${rows.length.toLocaleString('en-US')} account line${rows.length === 1 ? '' : 's'} read`];
-    if (col >= 0) {
-      const num = (v: string) => {
-        const neg = /^\(.*\)$/.test(v) || v.startsWith('-');
-        const n = Number(v.replace(/[(),\s-]/g, ''));
-        return Number.isNaN(n) ? 0 : neg ? -n : n;
-      };
-      const net = rows.reduce((s, r) => s + num(r[col] ?? '0'), 0);
-      notes.push(Math.abs(net) < 0.005 ? 'Debits equal credits — nets to nil' : `Out of balance by ${net.toLocaleString('en-US', { maximumFractionDigits: 2 })}`);
-    }
-    return notes;
-  } catch {
-    return [];
+/** "Jul '26" → 2026-07, "Q3 2026" → 2026-Q3, "H1 2026" → 2026-H1, "FY 2026" → FY2026 (the API's TB period key) */
+export function tbPeriodKey(label: string): string | null {
+  let m: RegExpExecArray | null;
+  if ((m = /^([A-Z][a-z]{2}) '(\d{2})$/.exec(label))) {
+    const mi = MONTHS.indexOf(m[1]);
+    return mi < 0 ? null : `20${m[2]}-${String(mi + 1).padStart(2, '0')}`;
   }
-};
+  if ((m = /^([QH][1-4]) (\d{4})$/.exec(label))) return `${m[2]}-${m[1]}`;
+  if ((m = /^FY (\d{4})$/.exec(label))) return `FY${m[1]}`;
+  return null;
+}
+
+const money = (n: number) => Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 
 /* ============================== the queue ============================== */
 
-/** timings for the stages after the transfer, in ms */
-const STAGE_MS: Partial<Record<TbStage, number>> = { validating: 1500, mapping: 1300 };
-const NEXT: Partial<Record<TbStage, TbStage>> = { validating: 'mapping', mapping: 'ready' };
 const TICK = 90;
 
 /**
- * Holds the TB jobs and runs their pipeline. Mounted by the screen rather than
- * the panel, so uploads keep going while the panel is closed.
+ * Holds the TB jobs and runs their pipeline. Mounted by the screen rather than the panel, so uploads keep
+ * going while the panel is closed. Pipeline:
+ *   uploading  — the transfer (timed on the client — the file is local)
+ *   validating — the file is read: columns found, every row checked, lines grouped by legal entity
+ *   mapping    — one trial balance per entity is saved to trial_balance_master for the TB period
+ *   ready      — saved; `savedTick` changes so the Trial Balance grid reloads
  */
-export function useTbUploads() {
+export function useTbUploads(periodId: string, uploadedBy: string | null = null) {
   const [settings, setSettings] = useState<TbSettings>({ freq: 'Monthly', dueDay: 5 });
   const [jobs, setJobs] = useState<TbJob[]>([]);
+  /** bumps after every save, so screens showing trial balances know to reload */
+  const [savedTick, setSavedTick] = useState(0);
   const uid = useRef(0);
-  /** CSV findings arrive asynchronously — kept until the job reaches "ready" */
-  const found = useRef<Record<string, string[]>>({});
+  /** the dropped files, by job id (kept out of state) */
+  const files = useRef<Record<string, File>>({});
+  /** jobs whose read-and-save has started, so it runs once */
+  const started = useRef<Set<string>>(new Set());
 
   const active = jobs.some((j) => j.stage === 'uploading' || j.stage === 'validating' || j.stage === 'mapping');
+  const patch = (id: string, p: Partial<TbJob>) => setJobs((all) => all.map((j) => (j.id === id ? { ...j, ...p } : j)));
 
+  // progress: the transfer completes on a timer; reading and saving creep towards 90% until they finish
   useEffect(() => {
     if (!active) return;
     const t = window.setInterval(() => {
       setJobs((all) => all.map((j) => {
         if (j.stage === 'uploading') {
-          // transfer rate scales with size — 1.6 s floor, ~6 MB/s, 9 s ceiling
-          const ms = Math.min(9000, 1600 + j.size / 6000);
+          // transfer rate scales with size — 0.8 s floor, ~6 MB/s, 9 s ceiling
+          const ms = Math.min(9000, 800 + j.size / 6000);
           const pct = Math.min(100, j.pct + (100 * TICK) / ms);
           if (pct < 100) return { ...j, pct };
           return j.period ? { ...j, stage: 'validating', pct: 0 } : { ...j, stage: 'needsPeriod', pct: 0, resume: 'validating' };
         }
-        const ms = STAGE_MS[j.stage];
-        if (!ms) return j;
-        const pct = Math.min(100, j.pct + (100 * TICK) / ms);
-        if (pct < 100) return { ...j, pct };
-        const next = NEXT[j.stage] as TbStage;
-        if (next !== 'ready') return { ...j, stage: next, pct: 0 };
-        // filing a second TB for the same period supersedes the first
-        const dup = all.find((o) => o.id !== j.id && o.stage === 'ready' && o.period === j.period);
-        return {
-          ...j, stage: 'ready', pct: 100,
-          notes: [...(found.current[j.id] ?? []), 'Accounts mapped to the local chart'],
-          warn: [j.warn, dup ? `Supersedes ${dup.name} for ${j.period}` : ''].filter(Boolean).join(' · ') || undefined,
-        };
+        if (j.stage === 'validating' || j.stage === 'mapping') return { ...j, pct: Math.min(90, j.pct + 6) };
+        return j;
       }));
     }, TICK);
     return () => window.clearInterval(t);
   }, [active]);
 
-  const add = useCallback((files: File[]) => {
-    if (!files.length) return;
-    const fresh: TbJob[] = files.map((f) => {
+  /** read the file, then save one trial balance per legal entity */
+  const process = useCallback(async (job: TbJob) => {
+    const file = files.current[job.id];
+    const tbPeriod = tbPeriodKey(job.period);
+    if (!file || !tbPeriod) { patch(job.id, { stage: 'failed', error: 'The TB period could not be read — pick one for this file.' }); return; }
+
+    let parsed: ParsedTbFile;
+    try {
+      parsed = await parseTbFile(file);
+    } catch (e) {
+      patch(job.id, { stage: 'failed', error: e instanceof Error ? e.message : 'The file could not be read' });
+      return;
+    }
+    const notes = [
+      `${parsed.rowCount.toLocaleString('en-US')} account line${parsed.rowCount === 1 ? '' : 's'} read`
+      + ` · ${parsed.entities.length} entit${parsed.entities.length === 1 ? 'y' : 'ies'}`,
+    ];
+    patch(job.id, { stage: 'mapping', pct: 0, notes });
+
+    const warns: string[] = [];
+    const failures: string[] = [];
+    let saved = 0;
+    for (const e of parsed.entities) {
+      try {
+        const tb = await trialBalanceApi.save(job.periodId, {
+          leCode: e.leCode, tbPeriod, sourceFile: file.name, uploadedBy, lines: e.lines,
+        });
+        saved += 1;
+        notes.push(`${tb.leCode} — ${tb.lineCount} line${tb.lineCount === 1 ? '' : 's'} saved · ${tb.isBalanced ? 'nets to nil' : `out of balance by ${money(tb.netAmount)}`}`);
+        if (!tb.isBalanced) warns.push(`${tb.leCode} is out of balance by ${money(tb.netAmount)}`);
+        if (tb.version > 1) warns.push(`replaced the earlier ${tb.leCode} TB for ${job.period} (version ${tb.version})`);
+      } catch (err) {
+        failures.push(`${e.leCode}: ${err instanceof Error ? err.message : 'not saved'}`);
+      }
+    }
+
+    if (!saved) {
+      patch(job.id, { stage: 'failed', notes, error: `Nothing was saved — ${failures.join('; ')}` });
+      return;
+    }
+    setSavedTick((t) => t + 1);
+    patch(job.id, {
+      stage: 'ready', pct: 100, notes,
+      warn: [...failures.map((f) => `not saved — ${f}`), ...warns].join(' · ') || undefined,
+    });
+  }, [uploadedBy]);
+
+  // a job that has reached "validating" (straight after the transfer, or once given a period) starts processing
+  useEffect(() => {
+    jobs.forEach((j) => {
+      if (j.stage === 'validating' && !started.current.has(j.id)) {
+        started.current.add(j.id);
+        void process(j);
+      }
+    });
+  }, [jobs, process]);
+
+  const add = useCallback((dropped: File[]) => {
+    if (!dropped.length) return;
+    const fresh: TbJob[] = dropped.map((f) => {
       const id = `tb${(uid.current += 1)}`;
       const ext = (f.name.split('.').pop() ?? '').toLowerCase();
       const base: TbJob = {
-        id, name: f.name, size: f.size, ext, period: detectPeriod(f.name, settings.freq),
+        id, name: f.name, size: f.size, ext, periodId, period: detectPeriod(f.name, settings.freq),
         stage: 'uploading', pct: 0, notes: [], addedAt: Date.now(),
       };
-      if (!ACCEPT.includes(ext)) return { ...base, stage: 'failed', error: `.${ext || '?'} is not accepted — use .xlsx, .xls or .csv` };
+      if (!ACCEPT.includes(ext)) return { ...base, stage: 'failed', error: `.${ext || '?'} is not accepted — use .xlsx or .csv` };
+      if (ext === 'xls') return { ...base, stage: 'failed', error: 'Old .xls workbooks cannot be read — save the sheet as .xlsx or .csv' };
       if (f.size > MAX_BYTES) return { ...base, stage: 'failed', error: `${fmtBytes(f.size)} is over the 500 MB limit` };
       if (f.size === 0) return { ...base, stage: 'failed', error: 'The file is empty' };
-      if (ext === 'csv') {
-        inspectCsv(f).then((n) => {
-          found.current[id] = n;
-          // a CSV that will not net to nil is flagged when it lands
-          const off = n.find((x) => x.startsWith('Out of balance'));
-          if (off) setJobs((all) => all.map((j) => (j.id === id ? { ...j, warn: off } : j)));
-        });
-      }
+      files.current[id] = f;
       return base;
     });
     setJobs((all) => [...fresh, ...all]);
-  }, [settings.freq]);
+  }, [settings.freq, periodId]);
 
   /** assigning a period releases a job that was waiting for one */
   const setPeriod = (id: string, period: string) =>
@@ -223,10 +258,10 @@ export function useTbUploads() {
       return { ...j, period };
     }));
 
-  const remove = (id: string) => setJobs((all) => all.filter((j) => j.id !== id));
+  const remove = (id: string) => { delete files.current[id]; setJobs((all) => all.filter((j) => j.id !== id)); };
   const clearFinished = () => setJobs((all) => all.filter((j) => j.stage !== 'ready' && j.stage !== 'failed'));
 
-  return { settings, setSettings, jobs, add, setPeriod, remove, clearFinished };
+  return { settings, setSettings, jobs, add, setPeriod, remove, clearFinished, savedTick };
 }
 
 export type TbUploads = ReturnType<typeof useTbUploads>;
@@ -242,12 +277,12 @@ const C = {
 const STAGES: { key: TbStage; label: string }[] = [
   { key: 'uploading', label: 'Upload' },
   { key: 'validating', label: 'Validate' },
-  { key: 'mapping', label: 'Map to COA' },
+  { key: 'mapping', label: 'Save' },
   { key: 'ready', label: 'Ready' },
 ];
 
 const STAGE_TXT: Record<TbStage, string> = {
-  uploading: 'Uploading', validating: 'Validating balances', mapping: 'Mapping to chart of accounts',
+  uploading: 'Uploading', validating: 'Reading and checking the file', mapping: 'Saving to the trial balance master',
   needsPeriod: 'Waiting for a period', ready: 'Ready', failed: 'Failed',
 };
 
@@ -532,10 +567,19 @@ export function TbUploadModal({ up, onClose, onSettings }: { up: TbUploads; onCl
   const periods = periodsFor(settings.freq);
   const due = nextDue(settings);
 
+  const downloadTemplate = () => {
+    const url = URL.createObjectURL(new Blob([TB_TEMPLATE_CSV], { type: 'text/csv' }));
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'trial-balance-template.csv';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   const pick = () => {
     const inp = document.createElement('input');
     inp.type = 'file';
-    inp.accept = '.xlsx,.xls,.csv';
+    inp.accept = '.xlsx,.csv';
     inp.multiple = true;
     inp.onchange = () => up.add(inp.files ? [...inp.files] : []);
     inp.click();
@@ -548,7 +592,7 @@ export function TbUploadModal({ up, onClose, onSettings }: { up: TbUploads; onCl
   return (
     <SidePanel
       id="upload-tb" title="Upload trial balances" icon={ICON.cloud} onClose={onClose} width={540}
-      subtitle="Drop one TB per period — each is validated and mapped to the chart of accounts on import. Uploads carry on if you close the panel."
+      subtitle="Drop one TB file per period — each is read, checked and saved as one trial balance per legal entity. Uploads carry on if you close the panel."
     >
           {/* cadence strip */}
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '10px 12px', borderRadius: '11px', background: C.card, border: `1px solid ${C.line}` }}>
@@ -597,8 +641,16 @@ export function TbUploadModal({ up, onClose, onSettings }: { up: TbUploads; onCl
               {over ? 'Release to upload' : <>Drag &amp; drop trial balances here, or <span style={{ color: '#3B5BDB', textDecoration: 'underline', textUnderlineOffset: '3px' }}>browse</span></>}
             </div>
             <div style={{ marginTop: '5px', fontSize: '11.5px', color: C.faint }}>
-              Several files at once · .xlsx, .xls, .csv · up to 500 MB each · period read from the file name
+              Several files at once · .xlsx or .csv · up to 500 MB each · period read from the file name, entity from the Legal Entity Code column
             </div>
+          </div>
+          <div style={{ marginTop: '-4px', textAlign: 'center' }}>
+            <button
+              type="button" className="fc-btn" onClick={downloadTemplate}
+              style={{ fontSize: '11.5px', fontWeight: 700, color: '#3B5BDB' }}
+            >
+              Download the TB template ↓
+            </button>
           </div>
 
           {/* summary */}
@@ -617,7 +669,7 @@ export function TbUploadModal({ up, onClose, onSettings }: { up: TbUploads; onCl
           {jobs.map((j) => <JobRow key={j.id} j={j} periods={periods} up={up} />)}
         <PanelFooter>
           <span style={{ flex: 1, fontSize: '11px', color: C.faint, fontStyle: 'italic' }}>
-            {running ? 'You can close this panel — uploads carry on and the status icon tracks them.' : 'Ready TBs load into the trial balance for their period.'}
+            {running ? 'You can close this panel — uploads carry on and the status icon tracks them.' : 'Ready TBs are saved and show in the trial balance for their period.'}
           </span>
           <button
             type="button" className="fc-h fc-btn" onClick={onClose}

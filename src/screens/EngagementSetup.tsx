@@ -83,13 +83,19 @@ const LE_COLS = [
   'LE Code', 'LE Name', 'Parent Entity', 'Entity Type', 'Country', 'Own. Direct', 'Own. Indirect',
   'Own. Total', 'NCI %', 'Consol %', 'Consol Method', 'Consol Structure', 'Local CCY', 'Funct. CCY',
   'Report CCY', 'Classification', 'Fiscal YE', 'Primary GAAP', 'Secondary GAAP', 'Acq. Date', 'Disposal Date',
+  // index 21 — kept last so the other column indexes stay put; displayed right after LE Name (LE_DISPLAY_ORDER)
+  'Registration ID',
 ];
+
+/** column indexes in the order the grid shows them by default */
+const LE_DISPLAY_ORDER = [0, 1, 21, ...Array.from({ length: 19 }, (_, k) => k + 2)];
 
 type FieldType = 'text' | 'dropdown' | 'pct' | 'auto' | 'date';
 
 const LE_TYPES: FieldType[] = [
   'text', 'text', 'text', 'dropdown', 'dropdown', 'pct', 'auto', 'auto', 'auto', 'auto', 'dropdown',
   'dropdown', 'dropdown', 'dropdown', 'dropdown', 'auto', 'dropdown', 'dropdown', 'dropdown', 'date', 'date',
+  'text',
 ];
 
 const TYPE_TINT: Record<FieldType, string | undefined> = {
@@ -138,6 +144,7 @@ const entityToRow = (e: LegalEntity): string[] => [
   dash(e.localCurrency), dash(e.functionalCurrency), dash(e.reportingCurrency), dash(e.classification),
   dash(e.fiscalYearEnd), dash(e.primaryGaap), dash(e.secondaryGaap),
   showDate(e.acquisitionDate), showDate(e.disposalDate),
+  dash(e.registrationId),
 ];
 
 /* grid row -> API entity (the reverse of entityToRow), used by the row Save button */
@@ -183,6 +190,7 @@ const rowToInput = (r: string[]): LegalEntityInput => ({
   secondaryGaap: blankCell(r[18]) || null,
   acquisitionDate: parseDate(r[19], 'Acq. Date'),
   disposalDate: parseDate(r[20], 'Disposal Date'),
+  registrationId: blankCell(r[21]) || null,
 });
 /** API field -> grid column label, so server validation messages name the column the user sees */
 const FIELD_LABEL: Record<string, string> = {
@@ -275,7 +283,7 @@ type UploadCell = string | number | boolean | Date | null | undefined;
 /** Legal Entity Master column indexes used by the upload checks */
 const UP = {
   code: 0, name: 1, parent: 2, type: 3, country: 4, direct: 5, indirect: 6, total: 7, nci: 8, consol: 9,
-  method: 10, local: 12, funct: 13, report: 14, fye: 16, gaap: 17, acq: 19, disposal: 20,
+  method: 10, local: 12, funct: 13, report: 14, fye: 16, gaap: 17, acq: 19, disposal: 20, reg: 21,
 } as const;
 const PCT_COLS: number[] = [UP.direct, UP.indirect, UP.total, UP.nci, UP.consol];
 const DATE_COLS: number[] = [UP.acq, UP.disposal];
@@ -392,6 +400,10 @@ function validateUpload(grid: UploadCell[][], existing: string[][]): Omit<Parsed
       else row[UP.fye] = `${f[1].padStart(2, '0')} ${MONTHS[mi]}`;
     }
 
+    // registration ID: optional, up to 50 characters
+    const reg = blankCell(row[UP.reg]);
+    if (reg.length > 50) errors.push(`Registration ID must be at most 50 characters (got ${reg.length})`);
+
     // dates
     const iso: Record<number, string | null> = {};
     DATE_COLS.forEach((ci) => {
@@ -445,6 +457,7 @@ function validateUpload(grid: UploadCell[][], existing: string[][]): Omit<Parsed
 const TEMPLATE_EXAMPLE = [
   'SG01', 'Singapore Operations Pte Ltd', 'US01', 'Subsidiary', 'Singapore', '100%', '', '', '',
   '100%', 'Full consolidation', 'APAC sub-group', 'SGD', 'SGD', 'USD', 'LCFC', '31 Dec', 'SFRS', 'IFRS', '01 Jan 2024', '',
+  '202412345K',
 ];
 
 function StructureUpload({
@@ -835,6 +848,7 @@ function initialCollapsed(data: string[][]): Set<string> {
  * Indices are Legal Entity Master columns (LE_COLS).
  */
 const DETAIL_GROUPS: { title: string; cols: number[] }[] = [
+  { title: 'Identification', cols: [21] },
   { title: 'Ownership', cols: [5, 6, 7, 8, 9] },
   { title: 'Consolidation', cols: [3, 10, 11] },
   { title: 'Currency', cols: [12, 13, 14, 15] },
@@ -1621,7 +1635,7 @@ function LegalEntityMaster() {
   }, [data, search]);
 
   /* shared table kit — ⋮ menu, filters, sort, freeze, drag to move, resize */
-  const leCols = useMemo<GridCol[]>(() => LE_COLS.map((label, ci) => ({ key: `c${ci}`, label, w: ci === 1 ? 210 : 132 })), []);
+  const leCols = useMemo<GridCol[]>(() => LE_DISPLAY_ORDER.map((ci) => ({ key: `c${ci}`, label: LE_COLS[ci], w: ci === 1 ? 210 : 132 })), []);
   const g = useGrid<{ r: string[]; i: number }>('eng-le-structure', leCols, rows, (x, k) => x.r[Number(k.slice(1))] ?? '', {
     lead: 38, defFreeze: 'c1', rowKey: (x) => String(x.i),
   });
@@ -2029,9 +2043,8 @@ const SECTIONS: CfgSection[] = [
     fields: [
       // options come from the LE Name column of legal_entity_master (loaded in EngagementConfiguration)
       { id: 'A1', label: 'Entity / company name', kind: 'multiselect', key: 'entity_name', req: true, help: 'Legal name printed on every statement header. Pick one or more from the Legal Entity Master.' },
-      { id: 'A2', label: 'Entity CIN / registration ID', kind: 'input', key: 'entity_id', req: true, help: 'CIN (India), company number (UK) or EIN (US). Links to the entity master.' },
-      { id: 'A3', label: 'Reporting framework', kind: 'select', key: 'reporting_framework', req: true, opts: ['Ind AS (Sch 3 Div II)', 'IFRS', 'US GAAP (private)', 'US GAAP (SEC)'], help: 'Top-level driver — sets comparative defaults, disclosure depth, ageing and ratio requirements.' },
-      { id: 'A4', label: 'SEC registrant type', kind: 'select', key: 'sec_registrant_type', req: true, opts: ['Standard', 'SRC (Smaller Reporting Co.)', 'EGC (Emerging Growth Co.)', 'Large accelerated', 'Accelerated', 'Non-accelerated'], help: 'Drives P&L comparative exceptions.' },
+      { id: 'A2', label: 'Reporting framework', kind: 'select', key: 'reporting_framework', req: true, opts: ['Ind AS (Sch 3 Div II)', 'IFRS', 'US GAAP (private)', 'US GAAP (SEC)'], help: 'Top-level driver — sets comparative defaults, disclosure depth, ageing and ratio requirements.' },
+      { id: 'A3', label: 'SEC registrant type', kind: 'select', key: 'sec_registrant_type', req: true, opts: ['Standard', 'SRC (Smaller Reporting Co.)', 'EGC (Emerging Growth Co.)', 'Large accelerated', 'Accelerated', 'Non-accelerated'], help: 'Drives P&L comparative exceptions.' },
     ],
   },
   {
@@ -2558,7 +2571,7 @@ function EngagementConfiguration() {
   /** the visibility rules that actually branch the form */
   const visible = (f: Field): boolean => {
     switch (f.id) {
-      case 'A4': return isSec;
+      case 'A3': return isSec;
       case 'B5head': case 'B5a': case 'B5b': case 'B5c': case 'B5d': case 'B5e':
         return cfg.fiscal_year_type === '52-53 week fiscal year';
       case 'C3': return cfg.tb_granularity === 'Custom';

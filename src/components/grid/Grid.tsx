@@ -70,6 +70,11 @@ export function useGrid<R>(
     rowKey?: (r: R, i: number) => string;
     /** keep rows that belong together (a journal entry's lines) in order when sorting */
     groupOf?: (r: R) => string;
+    /** with groupOf: also sort the rows inside each group (otherwise a group keeps its own line order) */
+    sortWithinGroups?: boolean;
+    /** columns whose position always follows the screen's order (e.g. period columns that change with the data);
+     *  a remembered order is ignored for them */
+    screenOrdered?: (key: string) => boolean;
   } = {},
 ) {
   const saved = useMemo(() => load(id), [id]);
@@ -87,15 +92,24 @@ export function useGrid<R>(
 
   useEffect(() => { save(id, { order, widths, freeze, sort, names }); }, [id, order, widths, freeze, sort, names]);
 
-  /* columns: saved order first, then any column the screen has added since */
+  /* columns: saved order first; a column the screen has added since goes next to the column it
+     follows in the screen's own order (or last when that column is gone) */
   const byKey = useMemo(() => Object.fromEntries(cols.map((c) => [c.key, c])), [cols]);
+  const screenOrdered = opts.screenOrdered;
   const ordered = useMemo(() => {
     const seen = new Set<string>();
     const out: GridCol[] = [];
-    order.forEach((k) => { if (byKey[k] && !seen.has(k)) { seen.add(k); out.push(byKey[k]); } });
-    cols.forEach((c) => { if (!seen.has(c.key)) out.push(c); });
+    order.forEach((k) => { if (byKey[k] && !seen.has(k) && !screenOrdered?.(k)) { seen.add(k); out.push(byKey[k]); } });
+    cols.forEach((c, i) => {
+      if (seen.has(c.key)) return;
+      const at = i > 0 ? out.findIndex((x) => x.key === cols[i - 1].key) : -1;
+      if (i === 0) out.unshift(c);              // a new first column stays first
+      else if (at >= 0) out.splice(at + 1, 0, c);
+      else out.push(c);
+      seen.add(c.key);
+    });
     return out.map((c) => ({ ...c, w: widths[c.key] ?? c.w, label: names[c.key] || c.label }));
-  }, [order, cols, byKey, widths, names]);
+  }, [order, cols, byKey, widths, names, screenOrdered]);
 
   /* rows: filter, then sort (keeping groups together when asked) */
   const view = useMemo(() => {
@@ -116,11 +130,12 @@ export function useGrid<R>(
         // sort the groups by their first row, keep each group's own line order
         const groups = new Map<string, R[]>();
         out.forEach((r) => { const g = opts.groupOf!(r); groups.set(g, [...(groups.get(g) ?? []), r]); });
-        out = [...groups.values()].sort((a, b) => cmp(a[0], b[0])).flat();
+        const list = [...groups.values()].map((g) => (opts.sortWithinGroups ? [...g].sort(cmp) : g));
+        out = list.sort((a, b) => cmp(a[0], b[0])).flat();
       } else out = [...out].sort(cmp);
     }
     return out;
-  }, [rows, filters, sort, byKey, valueOf, opts.groupOf]);
+  }, [rows, filters, sort, byKey, valueOf, opts.groupOf, opts.sortWithinGroups]);
 
   /* freeze panes — sticky offsets from the widths we already know */
   const lead = opts.lead ?? 0;

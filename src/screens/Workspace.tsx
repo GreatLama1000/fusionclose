@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import ImageSlot from '../components/ImageSlot';
+import ClientLogo from '../components/ClientLogo';
 import { useApp } from '../state/AppContext';
 import { PeriodCard, TenantCard, useWorkspaceTenants } from '../services/workspaceService';
 
@@ -256,7 +256,7 @@ export default function Workspace() {
                       background: t.active ? '#E4E8F0' : '#ECEFF6',
                     }}
                   >
-                    <ImageSlot id={t.logo} placeholder="Logo" fit="contain" />
+                    <ClientLogo url={t.logoUrl} name={t.name} slotId={t.logo} />
                   </div>
 
                   <div style={{ flex: 1, minWidth: 0 }}>

@@ -22,13 +22,18 @@ export type SetupFacts = {
   /** latest updated_at across both tables, ISO timestamp */
   lastUpdatedAt: string | null;
   /** the period's row in project_details; null when the period id is unknown */
-  project: { tenantName: string; duration: string; periodStatus: 'OPEN' | 'SOFT_CLOSED' | 'LOCKED' } | null;
+  project: {
+    tenantName: string; duration: string; periodStatus: 'OPEN' | 'SOFT_CLOSED' | 'LOCKED';
+    /** fingerprint of the stored logo; null when there is none */
+    logoHash: string | null;
+  } | null;
 };
 
 type Row = {
   entity_count: number; deconsolidated_count: number; configured_count: number; root_count: number;
   root_names: string[] | null; levels: number; last_updated_at: Date | null;
   tenant_name: string | null; duration: string | null; period_status: 'OPEN' | 'SOFT_CLOSED' | 'LOCKED' | null;
+  logo_hash: string | null;
 };
 
 /* parent_code is guarded by an FK and a self-reference CHECK, and the service refuses cycles on write;
@@ -67,12 +72,66 @@ SELECT
     (SELECT max(updated_at) FROM le),
     (SELECT max(updated_at) FROM engagement_config WHERE period_id = $1)
   )                                                                                     AS last_updated_at,
-  pd.tenant_name, pd.duration, pd.period_status
+  pd.tenant_name, pd.duration, pd.period_status, left(md5(pd.logo), 12) AS logo_hash
 FROM (SELECT 1) one
 LEFT JOIN project_details pd ON pd.period_id = $1
 `;
 
+/** Stage 2 (Financial Data Layer) trial balance facts for one period, from trial_balance_master */
+export type TrialBalanceFacts = {
+  /** active entities of the period's master (not deconsolidated) — the ones expected to submit a TB */
+  activeEntities: number;
+  /** of those, how many have at least one trial balance */
+  entitiesWithTb: number;
+  /** trial balances filed in the period (any entity, any TB period) */
+  tbCount: number;
+  /** trial balances whose lines do not net to nil */
+  outOfBalance: number;
+  /** distinct TB periods filed, e.g. ['2026-07', '2026-08'] */
+  tbPeriods: string[];
+  /** latest upload, ISO timestamp */
+  lastUploadedAt: string | null;
+};
+
+type TbRow = {
+  active_entities: number; entities_with_tb: number; tb_count: number; out_of_balance: number;
+  tb_periods: string[] | null; last_uploaded_at: Date | null;
+};
+
+const TB_FACTS_SQL = `
+WITH
+  active AS (
+    SELECT le_code FROM legal_entity_master
+     WHERE period_id = $1
+       AND consolidation_method <> 'Deconsolidated'
+       AND (disposal_date IS NULL OR disposal_date > current_date)
+  ),
+  tb AS (
+    SELECT le_code, tb_period, is_balanced, updated_at FROM trial_balance_master WHERE period_id = $1
+  )
+SELECT
+  (SELECT count(*)::int FROM active)                                                        AS active_entities,
+  (SELECT count(DISTINCT tb.le_code)::int FROM tb JOIN active a ON a.le_code = tb.le_code) AS entities_with_tb,
+  (SELECT count(*)::int FROM tb)                                                            AS tb_count,
+  (SELECT count(*)::int FROM tb WHERE NOT is_balanced)                                      AS out_of_balance,
+  (SELECT array_agg(DISTINCT tb_period ORDER BY tb_period) FROM tb)                         AS tb_periods,
+  (SELECT max(updated_at) FROM tb)                                                          AS last_uploaded_at
+`;
+
 export class CommandCenterRepository {
+  async trialBalanceFacts(db: Queryable, periodId: string): Promise<TrialBalanceFacts> {
+    const { rows } = await db.query<TbRow>(TB_FACTS_SQL, [periodId]);
+    const r = rows[0];
+    return {
+      activeEntities: r.active_entities,
+      entitiesWithTb: r.entities_with_tb,
+      tbCount: r.tb_count,
+      outOfBalance: r.out_of_balance,
+      tbPeriods: r.tb_periods ?? [],
+      lastUploadedAt: r.last_uploaded_at ? r.last_uploaded_at.toISOString() : null,
+    };
+  }
+
   async setupFacts(db: Queryable, periodId: string): Promise<SetupFacts> {
     const { rows } = await db.query<Row>(SETUP_FACTS_SQL, [periodId]);
     const r = rows[0];
@@ -85,7 +144,7 @@ export class CommandCenterRepository {
       levels: r.levels,
       lastUpdatedAt: r.last_updated_at ? r.last_updated_at.toISOString() : null,
       project: r.tenant_name && r.duration && r.period_status
-        ? { tenantName: r.tenant_name, duration: r.duration, periodStatus: r.period_status }
+        ? { tenantName: r.tenant_name, duration: r.duration, periodStatus: r.period_status, logoHash: r.logo_hash }
         : null,
     };
   }

@@ -9,6 +9,8 @@ export type LegalEntity = {
   periodId: string;
   code: string;
   name: string;
+  /** company registration number — CIN (India), company number (UK), EIN (US); optional */
+  registrationId: string | null;
   /** LE code of the parent within the same period; null for a root */
   parentCode: string | null;
   entityType: string;
@@ -54,6 +56,8 @@ export type EngagementConfigValues = Record<string, string>;
 
 /** One saved configuration: the answers for a single legal entity (LE Name) of a period. */
 export type EngagementConfigRecord = {
+  /** readable unique id: <LE Code>_config<running number>, e.g. DE01_config0008; kept when the row is edited */
+  configId: string;
   periodId: string;
   /** the LE Name from legal_entity_master this row belongs to */
   entityName: string;
