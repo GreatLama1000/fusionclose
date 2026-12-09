@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { PanelFooter, SidePanel } from './SidePanel';
 import { trialBalanceApi } from '../api/trialBalanceClient';
-import { ParsedTbFile, parseTbFile, TB_TEMPLATE_CSV } from '../services/tbFileParser';
+import { entityNotFound, TenantPeriod } from '../../shared/trialBalance';
+import { engagementSetupApi } from '../api/engagementSetupClient';
+import { ParsedTbFile, parseTbFile } from '../services/tbFileParser';
+import { monthLabel } from '../services/tbColumns';
+import { buildTbTemplate } from '../services/tbTemplate';
 
 /**
  * Trial-balance ingestion — the "Upload TB" flow on the Financial Data Layer.
@@ -13,8 +17,9 @@ import { ParsedTbFile, parseTbFile, TB_TEMPLATE_CSV } from '../services/tbFilePa
  *  - several TBs dropped at once, each tagged to a reporting period — read from
  *    the file name where it says one ("TB_Q3_2026.xlsx", "UK01 Jul-26.csv")
  *  - each runs a pipeline: upload → validate (the file is read and every row checked,
- *    src/services/tbFileParser.ts) → save (one trial balance per legal entity, through
- *    the trial balance API into trial_balance_master) → ready
+ *    src/services/tbFileParser.ts) → review (the rows are shown in a pop-up, TbReview.tsx) → save on
+ *    the user's say-so (one trial balance per legal entity, through the trial balance API into
+ *    trial_balance_master) → ready
  *  - a status button in the toolbar shows the batch's progress while the panel
  *    is closed, and opens the activity list
  *  - the cadence (ingestion frequency and due day) lives under the settings
@@ -31,7 +36,7 @@ export const TB_FREQS: TbFreq[] = ['Monthly', 'Quarterly', 'Half-yearly', 'Annua
 
 export type TbSettings = { freq: TbFreq; dueDay: number };
 
-export type TbStage = 'uploading' | 'validating' | 'mapping' | 'needsPeriod' | 'ready' | 'failed';
+export type TbStage = 'uploading' | 'validating' | 'needsPeriod' | 'review' | 'mapping' | 'ready' | 'failed';
 
 export type TbJob = {
   id: string;
@@ -42,6 +47,8 @@ export type TbJob = {
   periodId: string;
   /** the TB period, as shown: "Jul '26", "Q3 2026", "H1 2026", "FY 2026" */
   period: string;
+  /** the file has month columns, which set its periods */
+  monthly?: boolean;
   stage: TbStage;
   /** 0–100 for the transfer, then for the stage in hand */
   pct: number;
@@ -51,6 +58,8 @@ export type TbJob = {
   /** what processing found — row count, nets-to-nil, replaced period */
   notes: string[];
   warn?: string;
+  /** why a save was refused: unknown entities (nothing saved), or the trial balances the server rejected */
+  failures?: string[];
   addedAt: number;
 };
 
@@ -138,6 +147,7 @@ const TICK = 90;
  * going while the panel is closed. Pipeline:
  *   uploading  — the transfer (timed on the client — the file is local)
  *   validating — the file is read: columns found, every row checked, lines grouped by legal entity
+ *   review     — nothing is saved yet: the user checks the rows and presses Save (or discards the file)
  *   mapping    — one trial balance per entity is saved to trial_balance_master for the TB period
  *   ready      — saved; `savedTick` changes so the Trial Balance grid reloads
  */
@@ -149,7 +159,9 @@ export function useTbUploads(periodId: string, uploadedBy: string | null = null)
   const uid = useRef(0);
   /** the dropped files, by job id (kept out of state) */
   const files = useRef<Record<string, File>>({});
-  /** jobs whose read-and-save has started, so it runs once */
+  /** what each file held, by job id, from reading until it is saved */
+  const parsedFiles = useRef<Record<string, ParsedTbFile>>({});
+  /** jobs whose reading has started, so it runs once */
   const started = useRef<Set<string>>(new Set());
 
   const active = jobs.some((j) => j.stage === 'uploading' || j.stage === 'validating' || j.stage === 'mapping');
@@ -165,7 +177,7 @@ export function useTbUploads(periodId: string, uploadedBy: string | null = null)
           const ms = Math.min(9000, 800 + j.size / 6000);
           const pct = Math.min(100, j.pct + (100 * TICK) / ms);
           if (pct < 100) return { ...j, pct };
-          return j.period ? { ...j, stage: 'validating', pct: 0 } : { ...j, stage: 'needsPeriod', pct: 0, resume: 'validating' };
+          return { ...j, stage: 'validating', pct: 0 };
         }
         if (j.stage === 'validating' || j.stage === 'mapping') return { ...j, pct: Math.min(90, j.pct + 6) };
         return j;
@@ -174,11 +186,10 @@ export function useTbUploads(periodId: string, uploadedBy: string | null = null)
     return () => window.clearInterval(t);
   }, [active]);
 
-  /** read the file, then save one trial balance per legal entity */
+  /** read and check the file; nothing is saved until the user has reviewed it */
   const process = useCallback(async (job: TbJob) => {
     const file = files.current[job.id];
-    const tbPeriod = tbPeriodKey(job.period);
-    if (!file || !tbPeriod) { patch(job.id, { stage: 'failed', error: 'The TB period could not be read — pick one for this file.' }); return; }
+    if (!file) { patch(job.id, { stage: 'failed', error: 'The file could not be read' }); return; }
 
     let parsed: ParsedTbFile;
     try {
@@ -187,39 +198,84 @@ export function useTbUploads(periodId: string, uploadedBy: string | null = null)
       patch(job.id, { stage: 'failed', error: e instanceof Error ? e.message : 'The file could not be read' });
       return;
     }
+
+    // month columns name their own periods; a single-amount file needs one chosen for it
+    const monthly = parsed.months.length > 0;
+    const chosen = monthly ? null : tbPeriodKey(job.period);
+    if (!monthly && !chosen) {
+      started.current.delete(job.id);
+      patch(job.id, { stage: 'needsPeriod', pct: 0, resume: 'validating' });
+      return;
+    }
+    const filled = parsed.balances.map((b) => b.tbPeriod ?? chosen!).sort();
+    const period = !monthly ? job.period
+      : [...new Set([filled[0], filled[filled.length - 1]])].map(monthLabel).join(' – ');
+
     const notes = [
       `${parsed.rowCount.toLocaleString('en-US')} account line${parsed.rowCount === 1 ? '' : 's'} read`
-      + ` · ${parsed.entities.length} entit${parsed.entities.length === 1 ? 'y' : 'ies'}`,
+      + ` · ${parsed.entityCount} entit${parsed.entityCount === 1 ? 'y' : 'ies'}`,
     ];
-    patch(job.id, { stage: 'mapping', pct: 0, notes });
+    parsedFiles.current[job.id] = parsed;
+    patch(job.id, { stage: 'review', pct: 0, notes, monthly, period });
+  }, []);
+
+  /** save a reviewed file: one trial balance per legal entity (and month). True when every one was saved. */
+  const save = async (id: string): Promise<boolean> => {
+    const job = jobs.find((j) => j.id === id);
+    const parsed = parsedFiles.current[id];
+    const file = files.current[id];
+    if (!job || job.stage !== 'review' || !parsed || !file) return false;
+    const monthly = parsed.months.length > 0;
+    const chosen = monthly ? null : tbPeriodKey(job.period);
+    if (!monthly && !chosen) return false;
+    const notes = [...job.notes];
+    patch(id, { stage: 'mapping', pct: 0, failures: undefined });
+
+    // every entity in the file must be in this period's Legal Entity Master, or nothing is saved
+    let unknown: string[];
+    try {
+      const known = new Set((await engagementSetupApi.listEntities(job.periodId)).map((e) => e.code));
+      unknown = [...new Set(parsed.rows.map((r) => r.leCode))]
+        .filter((code) => !known.has(code))
+        .map((code) => entityNotFound(code, parsed.rows.filter((r) => r.leCode === code).map((r) => r.description)));
+    } catch (e) {
+      unknown = [`The Legal Entity Master could not be checked — ${e instanceof Error ? e.message : 'try again'}`];
+    }
+    if (unknown.length) {
+      patch(id, { stage: 'review', failures: unknown });
+      return false;
+    }
 
     const warns: string[] = [];
     const failures: string[] = [];
     let saved = 0;
-    for (const e of parsed.entities) {
+    for (const b of parsed.balances) {
+      const when = b.tbPeriod ? monthLabel(b.tbPeriod) : job.period;
+      const name = monthly ? `${b.leCode} ${when}` : b.leCode;
       try {
         const tb = await trialBalanceApi.save(job.periodId, {
-          leCode: e.leCode, tbPeriod, sourceFile: file.name, uploadedBy, lines: e.lines,
+          leCode: b.leCode, tbPeriod: b.tbPeriod ?? chosen!, sourceFile: file.name, uploadedBy, lines: b.lines,
         });
         saved += 1;
-        notes.push(`${tb.leCode} — ${tb.lineCount} line${tb.lineCount === 1 ? '' : 's'} saved · ${tb.isBalanced ? 'nets to nil' : `out of balance by ${money(tb.netAmount)}`}`);
-        if (!tb.isBalanced) warns.push(`${tb.leCode} is out of balance by ${money(tb.netAmount)}`);
-        if (tb.version > 1) warns.push(`replaced the earlier ${tb.leCode} TB for ${job.period} (version ${tb.version})`);
+        notes.push(`${name} — ${tb.lineCount} line${tb.lineCount === 1 ? '' : 's'} saved · ${tb.isBalanced ? 'nets to nil' : `out of balance by ${money(tb.netAmount)}`}`);
+        if (!tb.isBalanced) warns.push(`${name} is out of balance by ${money(tb.netAmount)}`);
+        if (tb.version > 1) warns.push(`replaced the earlier ${tb.leCode} TB for ${when} (version ${tb.version})`);
       } catch (err) {
-        failures.push(`${e.leCode}: ${err instanceof Error ? err.message : 'not saved'}`);
+        failures.push(`${name}: ${err instanceof Error ? err.message : 'not saved'}`);
       }
     }
 
     if (!saved) {
-      patch(job.id, { stage: 'failed', notes, error: `Nothing was saved — ${failures.join('; ')}` });
-      return;
+      patch(job.id, { stage: 'failed', notes, failures, error: `Nothing was saved — ${failures.join('; ')}` });
+      return false;
     }
     setSavedTick((t) => t + 1);
     patch(job.id, {
-      stage: 'ready', pct: 100, notes,
+      stage: 'ready', pct: 100, notes, failures,
       warn: [...failures.map((f) => `not saved — ${f}`), ...warns].join(' · ') || undefined,
     });
-  }, [uploadedBy]);
+    return failures.length === 0;
+  };
 
   // a job that has reached "validating" (straight after the transfer, or once given a period) starts processing
   useEffect(() => {
@@ -258,10 +314,10 @@ export function useTbUploads(periodId: string, uploadedBy: string | null = null)
       return { ...j, period };
     }));
 
-  const remove = (id: string) => { delete files.current[id]; setJobs((all) => all.filter((j) => j.id !== id)); };
+  const remove = (id: string) => { delete files.current[id]; delete parsedFiles.current[id]; setJobs((all) => all.filter((j) => j.id !== id)); };
   const clearFinished = () => setJobs((all) => all.filter((j) => j.stage !== 'ready' && j.stage !== 'failed'));
 
-  return { settings, setSettings, jobs, add, setPeriod, remove, clearFinished, savedTick };
+  return { settings, setSettings, jobs, add, setPeriod, remove, clearFinished, savedTick, save, parsedFiles };
 }
 
 export type TbUploads = ReturnType<typeof useTbUploads>;
@@ -283,11 +339,11 @@ const STAGES: { key: TbStage; label: string }[] = [
 
 const STAGE_TXT: Record<TbStage, string> = {
   uploading: 'Uploading', validating: 'Reading and checking the file', mapping: 'Saving to the trial balance master',
-  needsPeriod: 'Waiting for a period', ready: 'Ready', failed: 'Failed',
+  needsPeriod: 'Waiting for a period', review: 'Waiting for your review', ready: 'Ready', failed: 'Failed',
 };
 
 const stageIdx = (j: TbJob) =>
-  j.stage === 'needsPeriod' ? 1 : j.stage === 'failed' ? -1 : STAGES.findIndex((s) => s.key === j.stage);
+  j.stage === 'needsPeriod' ? 1 : j.stage === 'review' ? 2 : j.stage === 'failed' ? -1 : STAGES.findIndex((s) => s.key === j.stage);
 
 /** overall progress of one job across all four stages, 0–1 */
 const jobProgress = (j: TbJob) => {
@@ -299,7 +355,7 @@ const jobProgress = (j: TbJob) => {
 };
 
 const tone = (j: TbJob) =>
-  j.stage === 'failed' ? C.red : j.stage === 'ready' ? (j.warn ? C.amber : C.green) : j.stage === 'needsPeriod' ? C.amber : C.blue;
+  j.stage === 'failed' ? C.red : j.stage === 'ready' ? (j.warn ? C.amber : C.green) : j.stage === 'needsPeriod' || j.stage === 'review' ? C.amber : C.blue;
 
 const ICON = {
   upload: 'M12 16V4M7 9l5-5 5 5M5 20h14',
@@ -412,7 +468,7 @@ export function TbStatusButton({ up, onOpen }: { up: TbUploads; onOpen: () => vo
   const [open, setOpen] = useState(false);
   const { jobs } = up;
   const running = jobs.filter((j) => j.stage === 'uploading' || j.stage === 'validating' || j.stage === 'mapping');
-  const waiting = jobs.filter((j) => j.stage === 'needsPeriod');
+  const waiting = jobs.filter((j) => j.stage === 'needsPeriod' || j.stage === 'review');
   const failed = jobs.filter((j) => j.stage === 'failed');
   const live = jobs.filter((j) => j.stage !== 'failed');
   const prog = live.length ? live.reduce((s, j) => s + jobProgress(j), 0) / live.length : 0;
@@ -500,13 +556,13 @@ export function TbStatusButton({ up, onOpen }: { up: TbUploads; onOpen: () => vo
                       <div style={{ display: 'flex', alignItems: 'baseline', gap: '6px' }}>
                         <span style={{ flex: 1, minWidth: 0, fontSize: '12px', fontWeight: 700, color: C.ink, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{j.name}</span>
                         <span style={{ flex: 'none', fontSize: '10.5px', fontWeight: 700, color: t }}>
-                          {j.stage === 'ready' ? (j.warn ? 'Ready · check' : 'Ready') : j.stage === 'failed' ? 'Failed' : j.stage === 'needsPeriod' ? 'Needs period' : `${Math.round(jobProgress(j) * 100)}%`}
+                          {j.stage === 'ready' ? (j.warn ? 'Ready · check' : 'Ready') : j.stage === 'failed' ? 'Failed' : j.stage === 'needsPeriod' ? 'Needs period' : j.stage === 'review' ? 'Needs review' : `${Math.round(jobProgress(j) * 100)}%`}
                         </span>
                       </div>
                       <div style={{ fontSize: '10.5px', color: C.mute, margin: '2px 0 5px', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
                         {j.period || 'No period'} · {j.stage === 'failed' ? j.error : j.warn && j.stage === 'ready' ? j.warn : STAGE_TXT[j.stage]}
                       </div>
-                      {j.stage !== 'failed' && <Bar pct={jobProgress(j) * 100} color={t} thin still={j.stage === 'needsPeriod'} />}
+                      {j.stage !== 'failed' && <Bar pct={jobProgress(j) * 100} color={t} thin still={j.stage === 'needsPeriod' || j.stage === 'review'} />}
                     </div>
                   </div>
                 );
@@ -560,20 +616,34 @@ export function FileBadge({ ext, color, small }: { ext: string; color: string; s
 
 /* ============================== the uploader ============================== */
 
-export function TbUploadModal({ up, onClose, onSettings }: { up: TbUploads; onClose: () => void; onSettings: () => void }) {
+export function TbUploadModal({ up, period, onClose, onSettings }: {
+  up: TbUploads;
+  /** the current project period — its months are the template's columns */
+  period?: TenantPeriod;
+  onClose: () => void;
+  onSettings: () => void;
+}) {
   const { jobs, settings } = up;
   const [over, setOver] = useState(false);
   const depth = useRef(0);
   const periods = periodsFor(settings.freq);
   const due = nextDue(settings);
 
-  const downloadTemplate = () => {
-    const url = URL.createObjectURL(new Blob([TB_TEMPLATE_CSV], { type: 'text/csv' }));
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = 'trial-balance-template.csv';
-    a.click();
-    URL.revokeObjectURL(url);
+  const [templateError, setTemplateError] = useState<string | null>(null);
+
+  const downloadTemplate = async () => {
+    if (!period) return;
+    setTemplateError(null);
+    try {
+      const url = URL.createObjectURL(await buildTbTemplate(period));
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `trial-balance-template-${period.duration}.xlsx`;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setTemplateError(e instanceof Error ? e.message : 'The template could not be created');
+    }
   };
 
   const pick = () => {
@@ -587,12 +657,12 @@ export function TbUploadModal({ up, onClose, onSettings }: { up: TbUploads; onCl
 
   const running = jobs.filter((j) => j.stage === 'uploading' || j.stage === 'validating' || j.stage === 'mapping').length;
   const ready = jobs.filter((j) => j.stage === 'ready').length;
-  const attn = jobs.filter((j) => j.stage === 'needsPeriod' || j.stage === 'failed').length;
+  const attn = jobs.filter((j) => j.stage === 'needsPeriod' || j.stage === 'review' || j.stage === 'failed').length;
 
   return (
     <SidePanel
       id="upload-tb" title="Upload trial balances" icon={ICON.cloud} onClose={onClose} width={540}
-      subtitle="Drop one TB file per period — each is read, checked and saved as one trial balance per legal entity. Uploads carry on if you close the panel."
+      subtitle="Drop trial balance files — each is read and checked, then shown for you to review and save. Uploads carry on if you close the panel."
     >
           {/* cadence strip */}
           <div style={{ display: 'flex', alignItems: 'flex-start', gap: '10px', padding: '10px 12px', borderRadius: '11px', background: C.card, border: `1px solid ${C.line}` }}>
@@ -641,16 +711,17 @@ export function TbUploadModal({ up, onClose, onSettings }: { up: TbUploads; onCl
               {over ? 'Release to upload' : <>Drag &amp; drop trial balances here, or <span style={{ color: '#3B5BDB', textDecoration: 'underline', textUnderlineOffset: '3px' }}>browse</span></>}
             </div>
             <div style={{ marginTop: '5px', fontSize: '11.5px', color: C.faint }}>
-              Several files at once · .xlsx or .csv · up to 500 MB each · period read from the file name, entity from the Legal Entity Code column
+              Several files at once · .xlsx or .csv · up to 500 MB each · periods read from the month columns, entity from the Legal Entity Code column
             </div>
           </div>
           <div style={{ marginTop: '-4px', textAlign: 'center' }}>
             <button
-              type="button" className="fc-btn" onClick={downloadTemplate}
-              style={{ fontSize: '11.5px', fontWeight: 700, color: '#3B5BDB' }}
+              type="button" className="fc-btn" onClick={downloadTemplate} disabled={!period}
+              style={{ fontSize: '11.5px', fontWeight: 700, color: period ? '#3B5BDB' : C.faint }}
             >
               Download the TB template ↓
             </button>
+            {templateError && <div role="alert" style={{ fontSize: '11px', color: C.red }}>{templateError}</div>}
           </div>
 
           {/* summary */}
@@ -722,7 +793,7 @@ function JobRow({ j, periods, up }: { j: TbJob; periods: string[]; up: TbUploads
             <span style={{ fontSize: '9px', fontWeight: 700, letterSpacing: '.6px', textTransform: 'uppercase', color: j.period ? C.faint : C.amber }}>Period</span>
             <select
               value={j.period} onChange={(e) => up.setPeriod(j.id, e.target.value)}
-              disabled={j.stage === 'ready'}
+              disabled={j.stage === 'ready' || j.monthly}
               aria-label={`Period for ${j.name}`}
               style={{
                 height: '30px', minWidth: '112px', borderRadius: '8px', padding: '0 8px', fontFamily: 'inherit', fontSize: '12px', fontWeight: 700,
@@ -758,7 +829,7 @@ function JobRow({ j, periods, up }: { j: TbJob; periods: string[]; up: TbUploads
             {STAGES.map((s, i) => {
               const done = j.stage === 'ready' || i < si;
               const cur = i === si && j.stage !== 'ready';
-              const c = done ? (j.stage === 'ready' && j.warn ? C.amber : C.greenL) : cur ? (j.stage === 'needsPeriod' ? '#D97706' : C.blueL) : '#C3CADB';
+              const c = done ? (j.stage === 'ready' && j.warn ? C.amber : C.greenL) : cur ? (j.stage === 'needsPeriod' || j.stage === 'review' ? '#D97706' : C.blueL) : '#C3CADB';
               return (
                 <React.Fragment key={s.key}>
                   {i > 0 && <span style={{ flex: 1, height: '2px', borderRadius: '2px', background: done || cur ? `${c}88` : '#DDE2EE' }} />}
@@ -767,7 +838,7 @@ function JobRow({ j, periods, up }: { j: TbJob; periods: string[]; up: TbUploads
                       style={{
                         width: '16px', height: '16px', borderRadius: '50%', display: 'grid', placeItems: 'center', boxSizing: 'border-box',
                         background: done ? c : '#fff', border: `2px solid ${c}`, color: '#fff',
-                        animation: cur && j.stage !== 'needsPeriod' ? 'fcPulse 1.4s ease-in-out infinite' : undefined,
+                        animation: cur && j.stage !== 'needsPeriod' && j.stage !== 'review' ? 'fcPulse 1.4s ease-in-out infinite' : undefined,
                       }}
                     >
                       {done && <Svg d={ICON.check} size={9} w={3.4} />}
@@ -782,7 +853,7 @@ function JobRow({ j, periods, up }: { j: TbJob; periods: string[]; up: TbUploads
           {/* bar */}
           {j.stage !== 'ready' && (
             <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-              <div style={{ flex: 1 }}><Bar pct={jobProgress(j) * 100} color={t} still={j.stage === 'needsPeriod'} /></div>
+              <div style={{ flex: 1 }}><Bar pct={jobProgress(j) * 100} color={t} still={j.stage === 'needsPeriod' || j.stage === 'review'} /></div>
               <span style={{ flex: 'none', width: '34px', textAlign: 'right', fontSize: '11px', fontWeight: 700, color: C.mute, fontVariantNumeric: 'tabular-nums' }}>{pctAll}%</span>
             </div>
           )}

@@ -1,6 +1,6 @@
 /**
  * Contract for the Command Center summary, shared by the browser (src/services) and the server (server/).
- * Everything here is derived from legal_entity_master and engagement_config — nothing is stored separately.
+ * Everything here is derived from the database tables — nothing is stored separately.
  */
 
 export type SetupPartStatus = 'Not started' | 'In progress' | 'Complete';
@@ -25,6 +25,10 @@ export type TrialBalanceStageSummary = {
   coveragePct: number;
   /** Complete once every active entity has a TB and none is out of balance */
   status: SetupPartStatus;
+  /** FSLI mapping under the period's reporting framework; null with no accounts or no such hierarchy */
+  fsli: { framework: 'US_GAAP' | 'IFRS'; accounts: number; unmapped: number } | null;
+  /** trial balances out of balance + active entities without one; null when there is nothing to check */
+  blockers: number | null;
 };
 
 export type EngagementSetupSummary = {

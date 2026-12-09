@@ -1,8 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
+import { flushSync } from 'react-dom';
 import { useApp } from '../state/AppContext';
-import type { TrialBalance } from '../../shared/trialBalance';
+import type { TenantPeriod, TrialBalance } from '../../shared/trialBalance';
+import type { CoaMapping, FsliLine } from '../../shared/fsliMapping';
+import { FsliMappingState, useFsliMapping } from '../services/fsliMappingService';
 import { trialBalanceApi } from '../api/trialBalanceClient';
+import { tbPeriodLabel } from '../services/trialBalanceService';
+import { monthLabel, monthsBetween } from '../services/tbColumns';
 import { useTbUploads, TbUploads, TbUploadModal, TbStatusButton, TbSettingsPanel } from '../components/TbUpload';
+import { TbReview } from '../components/TbReview';
 import { JournalEntriesTab, useJournal } from './journal/JournalEntries';
 import { Clip, GridCol, GridHead, useGrid } from '../components/grid/Grid';
 import { useDismissOnClick } from '../hooks/useDismissOnClick';
@@ -15,7 +21,9 @@ import { useDismissOnClick } from '../hooks/useDismissOnClick';
  * mapping sub-view, which is reached from the TB tab's mapping button and hides
  * the header while open (`fdlHeaderOn`, line 10583).
  *
- * Data: tbAccounts 10191, tbMonthDefs 10204, tsSeed 6000,
+ * The FSLI hierarchy and mapping are loaded from and saved to the database (services/fsliMappingService.ts).
+ *
+ * Design data: tbAccounts 10191, tbMonthDefs 10204, tsSeed 6000,
  * fsliTree 5927, fsliCatalog 5893, fsliDefaultMap 5916, fsliMonDefault 5922.
  */
 
@@ -69,59 +77,71 @@ const PRIMARY_BTN: React.CSSProperties = {
 
 /* =========================== trial balance =========================== */
 
-/* The grid is built from the selected project period's trial balances in trial_balance_master
+/* The grid is built from the trial balances in trial_balance_master of the selected project period, plus
+   any other periods of the client ticked in the Periods drop-down
    (GET /api/v1/periods/:periodId/trial-balances?include=lines). */
 
-const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+/** one month as a column: its label and the quarter and year it rolls up into */
+type MonthCol = { key: string; label: string; q: string; fy: string };
 
-/** one TB period as a column: its label, the quarter and year it rolls up into, and a sort key */
-type TbPeriodCol = { key: string; label: string; q: string; fy: string; sort: string };
-
-/** 2026-07 → Jul '26 (Q3 2026, FY 2026); 2026-Q3 → Q3 2026; 2026-H1 → H1 2026; FY2026 → FY 2026 */
-function periodMeta(p: string): TbPeriodCol {
-  let m: RegExpExecArray | null;
-  if ((m = /^(\d{4})-(\d{2})$/.exec(p))) {
-    const y = Number(m[1]); const mo = Number(m[2]);
-    return { key: p, label: `${MON[mo - 1]} '${m[1].slice(2)}`, q: `Q${Math.ceil(mo / 3)} ${y}`, fy: `FY ${y}`, sort: `${p}-1` };
-  }
-  if ((m = /^(\d{4})-Q([1-4])$/.exec(p))) {
-    const label = `Q${m[2]} ${m[1]}`;
-    return { key: p, label, q: label, fy: `FY ${m[1]}`, sort: `${m[1]}-${String(Number(m[2]) * 3).padStart(2, '0')}-2` };
-  }
-  if ((m = /^(\d{4})-H([12])$/.exec(p))) {
-    const label = `H${m[2]} ${m[1]}`;
-    return { key: p, label, q: label, fy: `FY ${m[1]}`, sort: `${m[1]}-${m[2] === '1' ? '06' : '12'}-3` };
-  }
-  if ((m = /^FY(\d{4})$/.exec(p))) {
-    const label = `FY ${m[1]}`;
-    return { key: p, label, q: label, fy: label, sort: `${m[1]}-12-4` };
-  }
-  return { key: p, label: p, q: p, fy: p, sort: p };
+/** 2026-07 → Jul '26 (Q3 2026, FY 2026) */
+function monthMeta(key: string): MonthCol {
+  const y = key.slice(0, 4);
+  return { key, label: monthLabel(key), q: `Q${Math.ceil(Number(key.slice(5, 7)) / 3)} ${y}`, fy: `FY ${y}` };
 }
 
 /**
- * "6 entities · 60 account lines · monthly TBs Jul '26–Sep '26" — what the grid holds for the one project
- * period: its columns are the TB periods filed inside it (e.g. the three months of Q3 2026), not separate projects.
+ * The month a trial balance is stated at — the last month of its TB period: 2026-07 → 2026-07,
+ * 2026-Q2 → 2026-06, 2026-H1 → 2026-06. A fiscal year ends where its project period does
+ * (December when that period is not known).
  */
-function tbCounter(entities: number, lines: number, cols: TbPeriodCol[]): string {
-  if (!cols.length) return 'No trial balances';
-  const allMonths = cols.every((c) => /^\d{4}-\d{2}$/.test(c.key));
-  const span = cols.length === 1 ? cols[0].label : `${cols[0].label}–${cols[cols.length - 1].label}`;
-  const kind = allMonths ? `monthly TB${cols.length === 1 ? '' : 's'}` : `TB period${cols.length === 1 ? '' : 's'}`;
-  return `${entities} entit${entities === 1 ? 'y' : 'ies'} · ${lines} account line${lines === 1 ? '' : 's'} · ${kind} ${span}`;
+function closingMonth(tbPeriod: string, filedIn?: TenantPeriod): string {
+  let m: RegExpExecArray | null;
+  if ((m = /^(\d{4})-Q([1-4])$/.exec(tbPeriod))) return `${m[1]}-${String(Number(m[2]) * 3).padStart(2, '0')}`;
+  if ((m = /^(\d{4})-H([12])$/.exec(tbPeriod))) return `${m[1]}-${m[2] === '1' ? '06' : '12'}`;
+  if ((m = /^FY(\d{4})$/.exec(tbPeriod))) return filedIn?.duration === tbPeriod ? filedIn.endMonth : `${m[1]}-12`;
+  return tbPeriod;
 }
 
-const fmtNet = (n: number) =>
-  n === 0 ? '—' : n < 0
-    ? `(${Math.abs(n).toLocaleString('en-US', { maximumFractionDigits: 2 })})`
-    : n.toLocaleString('en-US', { maximumFractionDigits: 2 });
+/** which TB is kept when two close in the same month: the finest one (month, quarter, half, year) */
+const tbFineness = (tbPeriod: string) => (tbPeriod.startsWith('FY') ? 3 : tbPeriod.includes('H') ? 2 : tbPeriod.includes('Q') ? 1 : 0);
+
+/** "6 entities · 60 account lines · Jul '26–Sep '26" — what the grid holds and the months it spans */
+function tbCounter(entities: number, lines: number, cols: MonthCol[]): string {
+  if (!entities) return 'No trial balances';
+  const span = cols.length === 1 ? cols[0].label : `${cols[0].label}–${cols[cols.length - 1].label}`;
+  return `${entities} entit${entities === 1 ? 'y' : 'ies'} · ${lines} account line${lines === 1 ? '' : 's'} · ${span}`;
+}
+
+const formats = new Map<string, Intl.NumberFormat>();
+/** the currency pipe: 1234.5 in EUR → € 1,234.5; with no (or no single) currency, the plain number */
+function money(n: number, currency: string): string {
+  let f = formats.get(currency);
+  if (!f) {
+    f = new Intl.NumberFormat('en-US', {
+      minimumFractionDigits: 0, maximumFractionDigits: 2, ...(currency ? { style: 'currency', currency } : null),
+    });
+    formats.set(currency, f);
+  }
+  // one non-breaking space after the symbol (Intl adds its own only for codes such as CHF)
+  return f.formatToParts(n).map((p) => (p.type === 'currency' ? `${p.value} ` : p.type === 'literal' ? '' : p.value)).join('');
+}
+/** accounting style: credits in brackets, a dash for nil */
+const fmtNet = (n: number, currency: string) => (n === 0 ? '—' : n < 0 ? `(${money(-n, currency)})` : money(n, currency));
 /** sums of cent amounts, kept to the cent */
 const cents = (n: number) => Math.round(n * 100) / 100;
 
+/** applies a screen update as a cross-fade, where the browser can and the user has not asked for less motion */
+function crossFade(update: () => void) {
+  const doc = document as unknown as { startViewTransition?: (cb: () => void) => unknown };
+  if (!doc.startViewTransition || window.matchMedia('(prefers-reduced-motion: reduce)').matches) update();
+  else doc.startViewTransition(() => flushSync(update));
+}
+
 type Gran = 'monthly' | 'quarterly' | 'annually' | 'custom';
 
-/** one trial-balance account, its value per period bucket and its total */
-type TbRow = { key: string; head: [string, string, string, string]; vals: number[]; rowTot: number };
+/** one trial-balance account and its closing balance per period bucket */
+type TbRow = { key: string; head: [string, string, string, string, string]; vals: number[] };
 
 /** period columns are always shown newest first, whatever column order the table has remembered */
 const isPeriodCol = (key: string) => key.startsWith('b:');
@@ -129,10 +149,14 @@ const isPeriodCol = (key: string) => key.startsWith('b:');
 function TrialBalanceTab({
   onOpenFsli,
   unmapped,
+  mapping,
   up,
 }: {
   onOpenFsli: () => void;
-  unmapped: number;
+  /** trial balance accounts without a line item; null until loaded */
+  unmapped: number | null;
+  /** how many accounts there are to map, and under which framework */
+  mapping: { accounts: number | null; framework: string; error: string | null };
   /** the TB upload queue — held by the screen so uploads outlive this tab */
   up: TbUploads;
 }) {
@@ -140,47 +164,119 @@ function TrialBalanceTab({
   const [setOpen, setSetOpen] = useState(false);
   const [gran, setGran] = useState<Gran>('monthly');
   const [custOpen, setCustOpen] = useState(false);
-  const [custFrom, setCustFrom] = useState(0);
-  const [custTo, setCustTo] = useState(2);
+  /* the custom range is held as months, so it stays put when periods are added to the grid */
+  const [custFromKey, setCustFromKey] = useState<string | null>(null);
+  const [custToKey, setCustToKey] = useState<string | null>(null);
   const [full, setFull] = useState(false);
   const [valOpen, setValOpen] = useState(false);
 
-  /* ---- the selected period's trial balances, reloaded after every upload ---- */
   const { periodId } = useApp();
-  const [tbState, setTbState] = useState<{ tbs: TrialBalance[]; loading: boolean; error: string | null }>({ tbs: [], loading: true, error: null });
+
+  /* ---- the client's other periods, and which of them are ticked to show beside the current one ---- */
+  const [perOpen, setPerOpen] = useState(false);
+  const [periods, setPeriods] = useState<{ list: TenantPeriod[]; error: string | null }>({ list: [], error: null });
+  const [picked, setPicked] = useState<{ forPeriod: string; ids: string[] }>({ forPeriod: periodId, ids: [] });
+  useEffect(() => {
+    const ctrl = new AbortController();
+    setPeriods({ list: [], error: null });
+    trialBalanceApi
+      .tenantPeriods(periodId, ctrl.signal)
+      .then((list) => setPeriods({ list, error: null }))
+      .catch((e: unknown) => {
+        if (ctrl.signal.aborted) return;
+        setPeriods({ list: [], error: e instanceof Error ? e.message : 'Could not load periods' });
+      });
+    return () => ctrl.abort();
+  }, [periodId]);
+  // ticks belong to the period they were made on; in the list's order (newest first)
+  const extraIds = picked.forPeriod === periodId
+    ? periods.list.filter((p) => p.periodId !== periodId && picked.ids.includes(p.periodId)).map((p) => p.periodId)
+    : [];
+  const extraKey = extraIds.join(',');
+  const togglePeriod = (id: string) => setPicked({
+    forPeriod: periodId,
+    ids: extraIds.includes(id) ? extraIds.filter((x) => x !== id) : [...extraIds, id],
+  });
+
+  /* ---- the shown periods' trial balances, reloaded after every upload ---- */
+  /* forPeriod and shown say what the balances held are of: they stay on screen while the next ones load */
+  const [tbState, setTbState] = useState<{ tbs: TrialBalance[]; forPeriod: string; shown: string[]; loading: boolean; error: string | null }>(
+    { tbs: [], forPeriod: '', shown: [], loading: true, error: null },
+  );
   useEffect(() => {
     const ctrl = new AbortController();
     setTbState((s) => ({ ...s, loading: true, error: null }));
-    trialBalanceApi
-      .listWithLines(periodId, ctrl.signal)
-      .then((tbs) => setTbState({ tbs, loading: false, error: null }))
+    const ids = [periodId, ...(extraKey ? extraKey.split(',') : [])];
+    Promise.all(ids.map((id) => trialBalanceApi.listWithLines(id, ctrl.signal)))
+      // current period first, and within a period the finest TBs first — the order duplicates are settled in
+      .then((lists) => crossFade(() => {
+        if (ctrl.signal.aborted) return;
+        setTbState({
+          tbs: lists.flatMap((l) => [...l].sort((a, b) => tbFineness(a.tbPeriod) - tbFineness(b.tbPeriod))),
+          forPeriod: periodId,
+          shown: ids,
+          loading: false,
+          error: null,
+        });
+      }))
       .catch((e: unknown) => {
         if (ctrl.signal.aborted) return;
-        setTbState({ tbs: [], loading: false, error: e instanceof Error ? e.message : 'Could not load trial balances' });
+        setTbState({ tbs: [], forPeriod: periodId, shown: [], loading: false, error: e instanceof Error ? e.message : 'Could not load trial balances' });
       });
     return () => ctrl.abort();
-  }, [periodId, up.savedTick]);
-  const { tbs } = tbState;
+  }, [periodId, extraKey, up.savedTick]);
+  /** nothing of this period to show yet — as opposed to refreshing what is already on screen */
+  const waiting = tbState.forPeriod !== periodId || (tbState.loading && !tbState.tbs.length);
+  /**
+   * one TB per entity per closing month, so a balance is never counted twice. Only the entities with a TB in
+   * the current period are shown; the other periods add history for them.
+   */
+  const filed = useMemo(() => {
+    const current = new Set(tbState.tbs.filter((t) => t.periodId === periodId).map((t) => t.leCode));
+    const byKey = new Map<string, { tb: TrialBalance; month: string }>();
+    tbState.tbs.filter((t) => current.has(t.leCode)).forEach((tb) => {
+      const month = closingMonth(tb.tbPeriod, periods.list.find((p) => p.periodId === tb.periodId));
+      const key = `${tb.leCode}|${month}`;
+      if (!byKey.has(key)) byKey.set(key, { tb, month });
+    });
+    return [...byKey.values()];
+  }, [tbState.tbs, periods.list, periodId]);
+  const tbs = useMemo(() => filed.map((f) => f.tb), [filed]);
 
-  /** the TB periods present, oldest first (the custom-range picker and counter); the grid shows them newest first */
-  const months = useMemo(
-    () => [...new Set(tbs.map((t) => t.tbPeriod))].map(periodMeta).sort((a, b) => a.sort.localeCompare(b.sort)),
-    [tbs],
-  );
-  /** account rows: entity + LCOA + business unit, with the amount filed for each TB period */
+  /**
+   * every month of the shown periods, with or without a balance, oldest first (the custom-range picker and
+   * counter); the grid shows them newest first
+   */
+  const months = useMemo(() => {
+    const shown = [periodId, ...tbState.shown];
+    const keys = new Set(filed.map((f) => f.month));
+    periods.list
+      .filter((p) => shown.includes(p.periodId))
+      .forEach((p) => monthsBetween(p.startMonth, p.endMonth).forEach((k) => keys.add(k)));
+    return [...keys].sort().map(monthMeta);
+  }, [filed, periods.list, periodId, tbState.shown]);
+  /** account rows: entity + LCOA + business unit, with the amount at each closing month */
   const accounts = useMemo(() => {
-    const byKey = new Map<string, { key: string; head: [string, string, string, string]; at: Record<string, number> }>();
-    tbs.forEach((t) => t.lines.forEach((l) => {
-      const key = `${t.leCode}|${l.lcoa}|${l.bu ?? ''}`;
-      const row = byKey.get(key) ?? { key, head: [t.leCode, l.lcoa, l.description ?? '', l.bu ?? ''], at: {} };
+    const byKey = new Map<string, { key: string; head: [string, string, string, string, string]; at: Record<string, number> }>();
+    filed.forEach(({ tb: t, month }) => t.lines.forEach((l) => {
+      // balances in different currencies are never put on one row
+      const key = `${t.leCode}|${l.lcoa}|${l.bu ?? ''}|${l.currency ?? ''}`;
+      const row = byKey.get(key) ?? { key, head: [t.leCode, l.lcoa, l.description ?? '', l.bu ?? '', l.currency ?? ''], at: {} };
       if (!row.head[2] && l.description) row.head[2] = l.description;
-      row.at[t.tbPeriod] = cents((row.at[t.tbPeriod] ?? 0) + l.amount);
+      row.at[month] = cents((row.at[month] ?? 0) + l.amount);
       byKey.set(key, row);
     }));
     return [...byKey.values()].sort((a, b) => a.head[0].localeCompare(b.head[0]) || a.head[1].localeCompare(b.head[1], undefined, { numeric: true }));
-  }, [tbs]);
+  }, [filed]);
 
   const last = Math.max(0, months.length - 1);
+  /** the custom range's ends as column indexes; unset (or no longer shown) falls back to the first three */
+  const indexOfPeriod = (key: string | null, fallback: number) => {
+    const i = months.findIndex((m) => m.key === key);
+    return i < 0 ? fallback : i;
+  };
+  const custFrom = indexOfPeriod(custFromKey, 0);
+  const custTo = indexOfPeriod(custToKey, Math.min(2, last));
   const buckets = useMemo(() => {
     if (gran === 'quarterly' || gran === 'annually') {
       const field = gran === 'quarterly' ? 'q' : 'fy';
@@ -201,21 +297,16 @@ function TrialBalanceTab({
     return months.map((m, mi) => ({ label: m.label, months: [mi] })).reverse(); // newest first
   }, [gran, custFrom, custTo, months, last]);
 
-  const showTotal = buckets.length > 1;
-  const bucketTotals = buckets.map(() => 0);
-  let grand = 0;
+  /* balances are as at a date, so a quarter, year or custom range is never a sum: it shows its closing
+     balance — each entity's latest filed month inside it (an account missing from that TB is nil) */
+  const entityMonths = new Set(filed.map((f) => `${f.tb.leCode}|${f.month}`));
   const rows: TbRow[] = accounts.map((a) => {
-    const vals = buckets.map((b, bi) => {
-      const v = cents(b.months.reduce((s, mi) => s + (a.at[months[mi].key] ?? 0), 0));
-      bucketTotals[bi] = cents(bucketTotals[bi] + v);
-      return v;
+    const vals = buckets.map((b) => {
+      const closing = [...b.months].reverse().find((mi) => entityMonths.has(`${a.head[0]}|${months[mi].key}`));
+      return closing === undefined ? 0 : a.at[months[closing].key] ?? 0;
     });
-    const rowTot = cents(vals.reduce((x, y) => x + y, 0));
-    grand = cents(grand + rowTot);
-    return { key: a.key, head: a.head, vals, rowTot };
+    return { key: a.key, head: a.head, vals };
   });
-  const balanced = bucketTotals.every((t) => t === 0);
-  const offBalance = tbs.filter((t) => !t.isBalanced);
   const entityCount = new Set(tbs.map((t) => t.leCode)).size;
 
   /* stable keys — the period buckets change with the granularity */
@@ -225,15 +316,13 @@ function TrialBalanceTab({
     { key: 'desc', label: 'Local Account Description', w: 240 },
     { key: 'bu', label: 'Business Unit (BU)', w: 150 },
     ...buckets.map((b) => ({ key: `b:${b.label}`, label: b.label, w: 130, align: 'right' as const, num: true })),
-    ...(showTotal ? [{ key: 'total', label: 'Total', w: 140, align: 'right' as const, num: true }] : []),
-  ], [buckets, showTotal]);
+  ], [buckets]);
   const bIdx: Record<string, number> = Object.fromEntries(buckets.map((b, i) => [`b:${b.label}`, i]));
   const g = useGrid<TbRow>('fdl-tb2', gridCols, rows, (r, k) => {
     if (k === 'le') return r.head[0];
     if (k === 'lcoa') return r.head[1];
     if (k === 'desc') return r.head[2];
     if (k === 'bu') return r.head[3];
-    if (k === 'total') return r.rowTot;
     return bIdx[k] !== undefined ? r.vals[bIdx[k]] : '';
   }, {
     defFreeze: 'le', rowKey: (r) => r.key,
@@ -243,50 +332,73 @@ function TrialBalanceTab({
   });
   /**
    * Debit and credit totals of a set of account rows for one column — a month / quarter / fiscal-year bucket
-   * (whatever the granularity filter shows) or the Total column; null for the text columns.
+   * (whatever the granularity filter shows); null for the text columns. The totals carry a currency only when
+   * every row is in the same one.
    */
-  const drCrOf = (list: TbRow[], k: string): { dr: number; cr: number; net: number } | null => {
-    if (k !== 'total' && bIdx[k] === undefined) return null;
+  const drCrOf = (list: TbRow[], k: string): { dr: number; cr: number; net: number; currency: string } | null => {
+    if (bIdx[k] === undefined) return null;
     let dr = 0;
     let cr = 0;
     list.forEach((x) => {
-      const v = k === 'total' ? x.rowTot : x.vals[bIdx[k]];
+      const v = x.vals[bIdx[k]];
       if (v > 0) dr += v; else cr -= v;
     });
-    return { dr: cents(dr), cr: cents(cr), net: cents(dr - cr) };
+    const currency = list.every((x) => x.head[4] === list[0].head[4]) ? list[0]?.head[4] ?? '' : '';
+    return { dr: cents(dr), cr: cents(cr), net: cents(dr - cr), currency };
   };
-  const amt = (n: number) => n.toLocaleString('en-US', { maximumFractionDigits: 2 });
   /**
    * a subtotal / total cell: a dash when debits equal credits (the column ties); otherwise Dr and Cr plus
    * the difference, so an out-of-balance column shows what is off
    */
-  const drCrCell = (t: { dr: number; cr: number; net: number }) => (t.net === 0 ? (
-    <span title={`Dr ${amt(t.dr)} = Cr ${amt(t.cr)}`}>—</span>
+  const drCrCell = (t: { dr: number; cr: number; net: number; currency: string }) => (t.net === 0 ? (
+    <span title={`Dr ${money(t.dr, t.currency)} = Cr ${money(t.cr, t.currency)}`}>—</span>
   ) : (
     <span style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '1px', lineHeight: 1.3, padding: '5px 0' }}>
-      <span>Dr {amt(t.dr)}</span>
-      <span>Cr ({amt(t.cr)})</span>
-      <span>Net {fmtNet(t.net)}</span>
+      <span>Dr {money(t.dr, t.currency)}</span>
+      <span>Cr ({money(t.cr, t.currency)})</span>
+      <span>Net {fmtNet(t.net, t.currency)}</span>
     </span>
   ));
 
-  const checks = [
-    {
-      ok: tbs.length > 0,
-      text: tbs.length
-        ? `${tbs.length} trial balance${tbs.length === 1 ? '' : 's'} loaded for ${entityCount} entit${entityCount === 1 ? 'y' : 'ies'}.`
-        : 'No trial balances uploaded for this period yet.',
-    },
-    {
-      ok: tbs.length > 0 && !offBalance.length,
-      text: offBalance.length
-        ? `Debits do not equal credits in ${offBalance.map((t) => `${t.leCode} ${periodMeta(t.tbPeriod).label}`).join(', ')}.`
-        : 'Debits equal credits in every trial balance.',
-    },
-    { ok: balanced, text: balanced ? 'Net Amount column sums to nil across the trial balance.' : 'Net Amount column does not sum to nil.' },
-    { ok: unmapped === 0, text: unmapped > 0 ? `${unmapped} account${unmapped === 1 ? '' : 's'} await FSLI mapping.` : 'All accounts mapped to a Financial Statement Line Item.' },
-  ];
-  const issues = checks.filter((c) => !c.ok).length;
+  /* ---- validations: every figure comes from the balances shown and the saved FSLI mapping ---- */
+  const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+  const firstFew = (list: string[]) => `${list.slice(0, 5).join('; ')}${list.length > 5 ? `; and ${list.length - 5} more` : ''}`;
+  /** ok null = nothing to check yet */
+  const checks: { ok: boolean | null; text: string }[] = [];
+  if (waiting) checks.push({ ok: null, text: 'Loading trial balances…' });
+  else if (tbState.error) checks.push({ ok: false, text: `Could not load trial balances — ${tbState.error}` });
+  else if (!tbs.length) checks.push({ ok: false, text: 'No trial balances uploaded for this period yet.' });
+  else {
+    checks.push({ ok: true, text: `${count(tbs.length, 'trial balance')} loaded for ${count(entityCount, 'entity', 'entities')}.` });
+
+    const off = tbs.filter((t) => !t.isBalanced).map((t) => {
+      const currency = t.lines.every((l) => l.currency === t.lines[0].currency) ? t.lines[0]?.currency ?? '' : '';
+      return `${t.leCode} ${tbPeriodLabel(t.tbPeriod)} by ${money(Math.abs(t.netAmount), currency)}`;
+    });
+    checks.push(off.length
+      ? { ok: false, text: `Debits and credits differ in ${off.length} of ${count(tbs.length, 'trial balance')}: ${firstFew(off)}.` }
+      : { ok: true, text: `Debits equal credits in ${tbs.length === 1 ? 'the trial balance' : `all ${tbs.length} trial balances`}.` });
+
+    // each column of the grid, one currency at a time
+    const untied = buckets.flatMap((b, bi) => {
+      const net: Record<string, number> = {};
+      rows.forEach((r) => { net[r.head[4]] = cents((net[r.head[4]] ?? 0) + r.vals[bi]); });
+      return Object.entries(net).filter(([, v]) => v !== 0).map(([currency, v]) => `${b.label} ${fmtNet(v, currency)}`);
+    });
+    checks.push(untied.length
+      ? { ok: false, text: `Net Amount does not sum to nil: ${firstFew(untied)}.` }
+      : { ok: true, text: `Net Amount sums to nil in ${buckets.length === 1 ? buckets[0].label : `all ${buckets.length} period columns`}.` });
+  }
+  const total = mapping.accounts;
+  if (unmapped === null || total === null) {
+    checks.push(mapping.error ? { ok: false, text: `Could not load the FSLI mapping — ${mapping.error}` } : { ok: null, text: 'Loading the FSLI mapping…' });
+  } else if (total) {
+    checks.push(unmapped
+      ? { ok: false, text: `${unmapped} of ${count(total, 'account')} ${unmapped === 1 ? 'awaits' : 'await'} FSLI mapping (${mapping.framework}).` }
+      : { ok: true, text: `${total === 1 ? 'The only account is' : `All ${total} accounts are`} mapped to a Financial Statement Line Item (${mapping.framework}).` });
+  }
+  const issues = checks.filter((c) => c.ok === false).length;
+  const passed = checks.every((c) => c.ok === true);
 
   return (
     <section
@@ -307,13 +419,13 @@ function TrialBalanceTab({
           style={{
             display: 'inline-flex', alignItems: 'center', gap: '8px', height: '32px', padding: '0 13px',
             borderRadius: '9px', fontSize: '11.5px', fontWeight: 700,
-            ...(unmapped > 0
+            ...(unmapped !== 0
               ? { background: 'rgba(245,158,11,.12)', border: '1px solid rgba(245,158,11,.5)', color: '#B45309' }
               : { background: 'rgba(34,197,94,.12)', border: '1px solid rgba(34,197,94,.45)', color: '#15803D' }),
           }}
         >
-          <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: unmapped > 0 ? '#F59E0B' : '#16A34A' }} />
-          {unmapped > 0 ? `FSLI mapping · ${unmapped} pending` : 'FSLI mapping · all mapped'}
+          <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: unmapped !== 0 ? '#F59E0B' : '#16A34A' }} />
+          {unmapped === null ? 'FSLI mapping' : unmapped > 0 ? `FSLI mapping · ${unmapped} pending` : 'FSLI mapping · all mapped'}
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
             <path d="M9 6l6 6-6 6" />
           </svg>
@@ -326,8 +438,8 @@ function TrialBalanceTab({
             title="View trial-balance validations"
             style={{
               ...SOFT_BTN,
-              color: issues ? '#B45309' : '#15803D',
-              border: `1px solid ${issues ? 'rgba(245,158,11,.45)' : 'rgba(34,197,94,.4)'}`,
+              color: issues ? '#B45309' : passed ? '#15803D' : '#65708C',
+              border: `1px solid ${issues ? 'rgba(245,158,11,.45)' : passed ? 'rgba(34,197,94,.4)' : '#D3D9E6'}`,
             }}
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -355,7 +467,7 @@ function TrialBalanceTab({
                 </div>
                 {checks.map((c) => (
                   <div key={c.text} style={{ display: 'flex', alignItems: 'flex-start', gap: '9px', padding: '5px 0' }}>
-                    <span style={{ flex: 'none', marginTop: '5px', width: '8px', height: '8px', borderRadius: '50%', background: c.ok ? '#16A34A' : '#F59E0B' }} />
+                    <span style={{ flex: 'none', marginTop: '5px', width: '8px', height: '8px', borderRadius: '50%', background: c.ok === null ? '#A6AEC2' : c.ok ? '#16A34A' : '#F59E0B' }} />
                     <span style={{ flex: 1, fontSize: '11.5px', color: '#333D55', lineHeight: 1.4 }}>{c.text}</span>
                   </div>
                 ))}
@@ -399,12 +511,12 @@ function TrialBalanceTab({
                   <div style={{ fontSize: '10px', fontWeight: 700, letterSpacing: '.5px', textTransform: 'uppercase', color: '#9AA3BA' }}>
                     Custom period
                   </div>
-                  {([['From period', custFrom, setCustFrom], ['To period', custTo, setCustTo]] as const).map(([label, val, setter]) => (
+                  {([['From period', custFrom, setCustFromKey], ['To period', custTo, setCustToKey]] as const).map(([label, val, setter]) => (
                     <label key={label} style={{ fontSize: '11px', fontWeight: 700, color: '#65708C', display: 'flex', flexDirection: 'column', gap: '4px' }}>
                       {label}
                       <select
                         value={val}
-                        onChange={(e) => setter(Number(e.target.value))}
+                        onChange={(e) => setter(months[Number(e.target.value)].key)}
                         style={{ ...INSET, height: '32px', borderRadius: '8px', fontSize: '12px', padding: '0 9px', boxShadow: 'none' }}
                       >
                         {months.map((m, i) => <option key={m.key} value={i}>{m.label}</option>)}
@@ -423,12 +535,97 @@ function TrialBalanceTab({
           )}
         </div>
 
+        {/* periods to show — the current one always, others on request */}
+        <div style={{ position: 'relative' }}>
+          <button
+            type="button" className="fc-h fc-btn" onClick={() => setPerOpen((v) => !v)}
+            title="Show other periods beside the current one" aria-expanded={perOpen}
+            style={{ ...SOFT_BTN, ...(extraIds.length ? { color: '#2563EB', border: '1px solid rgba(59,130,246,.45)' } : null) }}
+          >
+            Periods
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M6 9l6 6 6-6" />
+            </svg>
+          </button>
+          {perOpen && (
+            <>
+              <div style={{ position: 'fixed', inset: 0, zIndex: 119 }} onClick={() => setPerOpen(false)} />
+              <div
+                role="group" aria-label="Periods shown"
+                style={{
+                  position: 'absolute', top: '38px', left: 0, zIndex: 120, width: '220px', maxHeight: '300px', overflowY: 'auto',
+                  background: '#F1F3F9', border: '1px solid #D3D9E6', borderRadius: '12px',
+                  boxShadow: '0 16px 36px rgba(45,54,80,.26)', padding: '12px',
+                }}
+              >
+                <div style={{ fontSize: '10px', fontWeight: 700, letterSpacing: '.5px', textTransform: 'uppercase', color: '#9AA3BA', marginBottom: '8px' }}>
+                  Periods
+                </div>
+                {periods.list.map((p) => {
+                  const current = p.periodId === periodId;
+                  return (
+                    <label
+                      key={p.periodId}
+                      style={{ display: 'flex', alignItems: 'center', gap: '9px', padding: '5px 0', fontSize: '12px', fontWeight: 600, color: current ? '#7A84A0' : '#333D55', cursor: current ? 'default' : 'pointer' }}
+                    >
+                      <input
+                        type="checkbox" disabled={current}
+                        checked={current || extraIds.includes(p.periodId)}
+                        onChange={() => togglePeriod(p.periodId)}
+                      />
+                      <span style={{ flex: 1 }}>{tbPeriodLabel(p.duration)}</span>
+                      {current && <span style={{ fontSize: '10px', color: '#9AA3BA' }}>Current</span>}
+                    </label>
+                  );
+                })}
+                {!periods.list.length && (
+                  <div style={{ fontSize: '11.5px', color: periods.error ? '#B42318' : '#7A84A0' }}>
+                    {periods.error ? `Could not load periods — ${periods.error}` : 'Loading…'}
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* what is ticked — the cross unticks it; the current period always stays */}
+        {periods.list
+          .filter((p) => p.periodId === periodId || extraIds.includes(p.periodId))
+          .map((p) => {
+            const current = p.periodId === periodId;
+            const name = tbPeriodLabel(p.duration);
+            return (
+              <span
+                key={p.periodId}
+                title={current ? `${name} is the current period` : undefined}
+                style={{
+                  display: 'inline-flex', alignItems: 'center', gap: '6px', height: '28px', padding: current ? '0 11px' : '0 6px 0 11px',
+                  borderRadius: '9px', fontSize: '11.5px', fontWeight: 700, whiteSpace: 'nowrap',
+                  ...(current
+                    ? { color: '#65708C', background: '#E4E8F0', border: '1px solid #D3D9E6' }
+                    : { color: '#2563EB', background: 'rgba(59,130,246,.1)', border: '1px solid rgba(59,130,246,.45)' }),
+                }}
+              >
+                {name}
+                {!current && (
+                  <button
+                    type="button" className="fc-btn" onClick={() => togglePeriod(p.periodId)}
+                    title={`Remove ${name}`} aria-label={`Remove ${name}`}
+                    style={{ width: '16px', height: '16px', borderRadius: '5px', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '13px', lineHeight: 1, color: '#2563EB' }}
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            );
+          })}
+
         <div style={{ flex: 1 }} />
         <span
           style={{ fontSize: '11px', color: '#9AA3BA' }}
           title="Account lines across the period's trial balances; TBs are filed per entity for each month (or quarter / year) inside the project period"
         >
-          {tbState.loading ? 'Loading…' : tbCounter(entityCount, accounts.length, months)}
+          {waiting ? 'Loading…' : tbCounter(entityCount, accounts.length, months)}
         </span>
         <button
           type="button" className="fc-h fc-btn" onClick={() => setFull((v) => !v)}
@@ -463,17 +660,27 @@ function TrialBalanceTab({
         </button>
       </div>
 
+      {/* the rows of a file that has been read, awaiting Save */}
+      <TbReview up={up} onSaved={() => setUpOpen(false)} />
+
       {upOpen && (
-        <TbUploadModal up={up} onClose={() => setUpOpen(false)} onSettings={() => { setUpOpen(false); setSetOpen(true); }} />
+        <TbUploadModal up={up} period={periods.list.find((p) => p.periodId === periodId)} onClose={() => setUpOpen(false)} onSettings={() => { setUpOpen(false); setSetOpen(true); }} />
       )}
 
-      <div style={{ overflow: 'auto', border: '1px solid #DCE0EB', borderRadius: '12px', flex: 1, minHeight: 0 }}>
-        {(tbState.loading || tbState.error || !tbs.length) ? (
+      {/* a slow refresh dims the table after a moment; a quick one is never seen */}
+      <div
+        aria-busy={tbState.loading}
+        style={{
+          overflow: 'auto', border: '1px solid #DCE0EB', borderRadius: '12px', flex: 1, minHeight: 0,
+          opacity: tbState.loading && !waiting ? 0.65 : 1, transition: `opacity .2s ease ${tbState.loading ? '.25s' : '0s'}`,
+        }}
+      >
+        {(waiting || tbState.error || !tbs.length) ? (
           <div
             role={tbState.error ? 'alert' : 'status'}
             style={{ padding: '40px 20px', textAlign: 'center', fontSize: '12.5px', color: tbState.error ? '#B42318' : '#7A84A0', fontWeight: tbState.error ? 700 : 400 }}
           >
-            {tbState.loading
+            {waiting
               ? 'Loading trial balances…'
               : tbState.error
                 ? `Could not load trial balances — ${tbState.error}`
@@ -500,10 +707,10 @@ function TrialBalanceTab({
                     if (c.key === 'desc' || c.key === 'bu') {
                       return <td key={c.key} style={g.td(c, bg, { color: '#65708C', fontSize: '10.5px' })}><Clip g={g} rk={r.key} ck={c.key}>{r.head[c.key === 'desc' ? 2 : 3]}</Clip></td>;
                     }
-                    const v = c.key === 'total' ? r.rowTot : r.vals[bIdx[c.key]];
+                    const v = r.vals[bIdx[c.key]];
                     return (
-                      <td key={c.key} style={g.td(c, bg, { fontSize: '10.5px', fontVariantNumeric: 'tabular-nums', fontWeight: c.key === 'total' ? 700 : 400, color: v < 0 ? '#B42318' : c.key === 'total' ? '#232C42' : '#333D55' })}>
-                        {fmtNet(v)}
+                      <td key={c.key} style={g.td(c, bg, { fontSize: '10.5px', fontVariantNumeric: 'tabular-nums', color: v < 0 ? '#B42318' : '#333D55' })}>
+                        {fmtNet(v, r.head[4])}
                       </td>
                     );
                   })}
@@ -564,129 +771,15 @@ type Node =
   | { kind: 'leaf'; key: string; label: string }
   | { kind: 'sub'; key: string; label: string };
 
-const T = {
-  grp: (key: string, label: string, kids: Node[]): Node => ({ kind: 'grp', key, label, kids }),
-  leaf: (key: string, label: string): Node => ({ kind: 'leaf', key, label }),
-  /** subtotals are keyed so their captions can be renamed like any other label */
-  sub: (key: string, label: string): Node => ({ kind: 'sub', key, label }),
-};
-
-/**
- * How the hierarchy is presented — framework, any manual re-ordering, renamed
- * labels and the confirmation stamp. Held by the screen so it survives leaving
- * the mapping view.
- */
-export type FsliLayout = {
-  fw: 'usgaap' | 'ifrs';
-  /** parent key → child keys, once the user has promoted / demoted something */
-  order: Record<string, string[]>;
-  labels: Record<string, string>;
-  confirmed: { by: string; at: string } | null;
-};
-
-export const FSLI_LAYOUT0: FsliLayout = { fw: 'usgaap', order: {}, labels: {}, confirmed: null };
-
-/**
- * The standard order for a framework (design `fwOrder`, line 8251). The Balance
- * Sheet always leads and the Income Statement follows; the framework only
- * decides whether current or non-current items come first.
- */
-const fwOrder = (fw: FsliLayout['fw']): Record<string, string[]> => ({
-  root: ['bs', 'is'],
-  assets: fw === 'ifrs' ? ['nca', 'ca'] : ['ca', 'nca'],
-  liab: fw === 'ifrs' ? ['ncl', 'cl', 'eq'] : ['cl', 'ncl', 'eq'],
-});
-
-const FSLI_TREE: Node[] = [
-  T.grp('bs', 'Balance Sheet', [
-    T.grp('assets', 'Assets', [
-      T.grp('ca', 'Current assets', [
-        T.leaf('cash', 'Cash and cash equivalents'),
-        T.leaf('sti', 'Short-term investments'),
-        T.leaf('ar', 'Accounts receivable, net'),
-        T.leaf('inv', 'Inventories, net'),
-        T.leaf('cca', 'Contract cost assets'),
-        T.leaf('ppd', 'Prepaid expenses and other current assets'),
-        T.leaf('ahs', 'Assets held for sale'),
-        T.sub('tca', 'Total current assets'),
-      ]),
-      T.grp('nca', 'Non-current assets', [
-        T.leaf('ppe', 'Property, plant & equipment, net'),
-        T.leaf('intang', 'Intangible assets'),
-        T.leaf('gw', 'Goodwill'),
-        T.leaf('rou', 'Right-of-use assets'),
-        T.leaf('dta', 'Deferred tax assets'),
-        T.sub('tnca', 'Total non-current assets'),
-      ]),
-      T.sub('ta', 'Total assets'),
-    ]),
-    T.grp('liab', 'Liabilities and stockholders’ equity', [
-      T.grp('cl', 'Current liabilities', [
-        T.leaf('ap', 'Trade and other payables'),
-        T.leaf('accr', 'Accrued liabilities'),
-        T.leaf('stb', 'Short-term borrowings'),
-        T.sub('tcl', 'Total current liabilities'),
-      ]),
-      T.grp('ncl', 'Non-current liabilities', [
-        T.leaf('ltb', 'Long-term borrowings'),
-        T.leaf('dtl', 'Deferred tax liabilities'),
-        T.leaf('lease', 'Lease liabilities'),
-        T.sub('tncl', 'Total non-current liabilities'),
-      ]),
-      T.grp('eq', 'Stockholders’ equity', [
-        T.leaf('sc', 'Share capital & reserves'),
-        T.leaf('re', 'Retained earnings'),
-        T.sub('teq', 'Total equity'),
-      ]),
-    ]),
-  ]),
-  T.grp('is', 'Income Statement', [
-    T.leaf('rev', 'Revenue'),
-    T.leaf('cos', 'Cost of sales'),
-    T.leaf('opex', 'Operating expenses'),
-    T.leaf('fin', 'Finance costs'),
-    T.leaf('tax', 'Income tax expense'),
-  ]),
-];
-
-const CATALOG: [string, string][] = [
-  ['1000', 'Operating Account'], ['1015', 'Secondary Account'], ['1025', 'Operating Account - Prior'],
-  ['1030', 'Money Market Account'], ['1115', 'Accounts Receivable - Other'], ['1116', 'Accounts Receivable - Related Party'],
-  ['1210', 'Raw Materials'], ['1220', 'Packaging'], ['1230', 'Interim Sales'], ['1240', 'WIP'], ['1290', 'Inventory Reserve'],
-  ['1205', 'Inventory in Transit'], ['1100', 'Accounts Receivable - Trade'], ['1110', 'Accounts Receivable - Intercompany Trade'],
-  ['1190', 'AR Doubtful Allowance'], ['1280', 'Inventory Adjustments'], ['1295', 'Inventory - Other'],
-  ['1296', 'Inventory - Tariff Costs'], ['1299', 'Inventory-Contra'], ['1305', 'Accrued Taxes Receivable'],
-  ['1309', 'Vendor Prepayments'], ['1310', 'Prepaid Insurance'], ['1311', 'Prepaid Marketing'],
-  ['1313', 'Prepaid Licenses & Subscriptions'], ['1330', 'Other Prepaids'], ['1390', 'Derivative Contract - Short Term'],
-  ['1400', 'PP&E: Manufacturing Equipment'], ['1410', 'PP&E: Vehicles'], ['1420', 'PP&E: Computer Equipment'],
-  ['1430', 'PP&E: Marketing Equipment'], ['1440', 'PP&E: Furniture and Fixtures'], ['1450', 'PP&E: Leasehold Improvements'],
-  ['1460', 'PP&E: Software'], ['1480', 'Construction in Progress'], ['1490', 'ROU Finance Lease'],
-  ['1500', 'PP&E: Manufacturing Equipment - Accum Depr'], ['1510', 'PP&E: Vehicles - Accum Depr'],
-  ['1520', 'PP&E: Computer Equipment - Accum Depr'], ['1600', 'Goodwill - Acquired'], ['1650', 'Intangibles - Customer Lists'],
-  ['1700', 'Deferred Tax Asset'], ['2010', 'Trade Payables'], ['2020', 'Accrued Payroll'], ['2100', 'Short-term Borrowings'],
-  ['2200', 'Accrued Interest Payable'], ['2500', 'Long-term Borrowings'], ['2600', 'Deferred Tax Liability'],
-  ['2700', 'Lease Liability - Non-current'], ['3000', 'Share Capital'], ['3100', 'Additional Paid-in Capital'],
-  ['3200', 'Retained Earnings'], ['4010', 'Revenue - Goods'], ['4020', 'Revenue - Services'],
-  ['5010', 'Cost of Sales - Materials'], ['5020', 'Cost of Sales - Labor'], ['6100', 'Selling Expenses'],
-  ['6200', 'General & Administrative'], ['6240', 'Restructuring Costs'], ['6250', 'Cloud Subscription Costs'],
-  ['7100', 'Interest Expense'], ['8100', 'Income Tax Expense'],
-];
-
-const CATALOG_NAME = Object.fromEntries(CATALOG);
-
-const DEFAULT_MAP: Record<string, string[]> = {
-  cash: ['1000', '1015', '1025'],
-  sti: ['1030'],
-  ar: ['1115', '1116'],
-  inv: ['1210', '1220', '1230', '1240', '1290'],
-  cca: ['1205'],
-};
-
-const MON_DEFAULT: Record<string, 'mon' | 'non'> = {
-  cash: 'mon', sti: 'mon', ar: 'mon', dta: 'mon', inv: 'non', cca: 'non', ahs: 'non', ppe: 'non',
-  intang: 'non', gw: 'non', rou: 'non', ap: 'mon', accr: 'mon', stb: 'mon', ltb: 'mon', dtl: 'mon',
-  lease: 'mon', sc: 'non', re: 'non', rev: 'non', cos: 'non', opex: 'non', fin: 'non', tax: 'non',
-};
+/** the flat headings → the tree, siblings in their saved order */
+function toTree(lines: FsliLine[], parentKey: string | null = null): Node[] {
+  return lines
+    .filter((l) => l.parentKey === parentKey)
+    .sort((a, b) => a.sortOrder - b.sortOrder)
+    .map((l) => (l.nodeType === 'group'
+      ? { kind: 'grp', key: l.lineKey, label: l.label, kids: toTree(lines, l.lineKey) }
+      : { kind: l.nodeType === 'line' ? 'leaf' : 'sub', key: l.lineKey, label: l.label }));
+}
 
 /** MON_META, design line 8299 */
 const MON_META = {
@@ -702,45 +795,49 @@ const POOL_TOGGLE: React.CSSProperties = {
   boxShadow: 'inset 1px 1px 3px rgba(166,175,195,.5),inset -1px -1px 3px rgba(255,255,255,.9)',
 };
 
-function FsliMapping({
-  onBack, map, setMap, layout, setLayout,
-}: {
-  onBack: () => void;
-  map: Record<string, string[]>;
-  setMap: (m: Record<string, string[]>) => void;
-  layout: FsliLayout;
-  setLayout: (l: FsliLayout) => void;
-}) {
+function FsliMapping({ onBack, fsli }: { onBack: () => void; fsli: FsliMappingState }) {
   const { currentUser } = useApp();
   const confirmBy = currentUser.name;
+  const { framework: fw, data } = fsli;
   const [poolOpen, setPoolOpen] = useState(true);
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({});
-  const [mon, setMon] = useState<Record<string, 'mon' | 'non'>>(MON_DEFAULT);
-  /** per-account overrides of the line item's classification (design: coaMon) */
-  const [coaMon, setCoaMon] = useState<Record<string, 'mon' | 'non'>>({});
   const [poolQ, setPoolQ] = useState('');
   const [over, setOver] = useState<string | null>(null);
   const [drag, setDrag] = useState<string | null>(null);
   const [sel, setSel] = useState<string[]>([]);
   const [anchor, setAnchor] = useState<string | null>(null);
 
-  const mapped = new Set(Object.values(map).flat());
-  const pool = CATALOG.filter(([code, name]) =>
-    !mapped.has(code) && (code + ' ' + name).toLowerCase().includes(poolQ.trim().toLowerCase()),
-  );
-  const displayCodes = pool.map(([c]) => c);
+  const lines = data?.lines ?? [];
+  const tree = toTree(lines);
+  const lineOf = new Map(lines.map((l) => [l.lineKey, l]));
+  const accountOf = new Map((data?.accounts ?? []).map((a) => [a.lcoa, a]));
+  /** the screen maps an account for every entity; per-entity mappings are saved back untouched */
+  const forAll = (data?.mappings ?? []).filter((m) => m.leCode === null);
+  const perEntity = (data?.mappings ?? []).filter((m) => m.leCode !== null);
+  const mappingOf = new Map(forAll.map((m) => [m.lcoa, m]));
+  const map: Record<string, string[]> = {};
+  forAll.forEach((m) => { (map[m.lineKey] = map[m.lineKey] ?? []).push(m.lcoa); });
+  const mapped = new Set(mappingOf.keys());
+  const about = (code: string) => [code, accountOf.get(code)?.description, accountOf.get(code)?.bu].filter(Boolean).join('  ·  ');
+  const pool = (fsli.unmapped ?? []).filter((a) => about(a.lcoa).toLowerCase().includes(poolQ.trim().toLowerCase()));
+  const displayCodes = pool.map((a) => a.lcoa);
 
   /** move one or many accounts at once (design: fsliMoveMany, line 5980) */
   const assignMany = (codes: string[], target: string | null) => {
-    const next: Record<string, string[]> = {};
-    Object.keys(map).forEach((k) => { next[k] = map[k].filter((x) => !codes.includes(x)); });
-    if (target) next[target] = [...(next[target] ?? []), ...codes];
-    setMap(next);
-    if (layout.confirmed) setLayout({ ...layout, confirmed: null });
+    const moved: CoaMapping[] = !target ? [] : codes.map((lcoa) => {
+      // an override that now says the same as the line item is dropped
+      const kept = mappingOf.get(lcoa)?.monetary ?? null;
+      return { lcoa, leCode: null, lineKey: target, monetary: kept === lineOf.get(target)?.monetary ? null : kept };
+    });
+    fsli.change({ mappings: [...forAll.filter((m) => !codes.includes(m.lcoa)), ...moved, ...perEntity] });
     setSel([]);
     setAnchor(null);
   };
   const assign = (code: string, target: string | null) => assignMany([code], target);
+
+  /** one account's own classification; null follows the line item */
+  const setAccountMonetary = (lcoa: string, monetary: boolean | null) =>
+    fsli.change({ mappings: [...forAll.map((m) => (m.lcoa === lcoa ? { ...m, monetary } : m)), ...perEntity] });
 
   /** click / shift-click range / ctrl-click toggle (design: onTileClick, line 8404) */
   const onTileClick = (code: string) => (e: React.MouseEvent) => {
@@ -764,40 +861,28 @@ function FsliMapping({
   /** dragging a selected tile carries the whole selection */
   const dragPayload = (code: string) => (sel.includes(code) && sel.length > 1 ? sel : [code]);
 
-  /* ---- presentation order (design `buildFsli()` fwOrder / orderChildren, line 8257) ---- */
-  const { fw, order: orderOv, labels } = layout;
-  /** any change to the hierarchy or the mapping re-opens it for confirmation */
-  const patchLayout = (p: Partial<FsliLayout>) => setLayout({ ...layout, ...p, confirmed: null });
-
-  const orderChildren = (nodes: Node[], parentKey: string) => {
-    const movable = nodes.filter((n): n is Exclude<Node, { kind: 'sub' }> => n.kind !== 'sub');
-    const subs = nodes.filter((n) => n.kind === 'sub');
-    const byKey = Object.fromEntries(movable.map((n) => [n.key, n]));
-    const want = orderOv[parentKey] ?? fwOrder(fw)[parentKey] ?? movable.map((n) => n.key);
-    const list = want.map((k) => byKey[k]).filter(Boolean);
-    movable.forEach((n) => { if (!list.includes(n)) list.push(n); });
-    return { list, subs, keys: list.map((n) => n.key) };
+  /* ---- presentation order: as saved; subtotals stay at the foot of their group ---- */
+  const orderChildren = (nodes: Node[]) => {
+    const list = nodes.filter((n) => n.kind !== 'sub');
+    return { list, subs: nodes.filter((n) => n.kind === 'sub'), keys: list.map((n) => n.key) };
   };
 
   /** promote / demote within the parent — swaps with the sibling above or below */
-  const move = (parentKey: string, keys: string[], key: string, dir: -1 | 1) => () => {
-    const i = keys.indexOf(key);
-    const j = i + dir;
-    if (i < 0 || j < 0 || j >= keys.length) return;
-    const nk = [...keys];
-    [nk[i], nk[j]] = [nk[j], nk[i]];
-    patchLayout({ order: { ...orderOv, [parentKey]: nk } });
+  const move = (keys: string[], key: string, dir: -1 | 1) => () => {
+    const a = lineOf.get(key);
+    const b = lineOf.get(keys[keys.indexOf(key) + dir]);
+    if (!a || !b) return;
+    fsli.change({ lines: [{ lineKey: a.lineKey, sortOrder: b.sortOrder }, { lineKey: b.lineKey, sortOrder: a.sortOrder }] });
   };
 
   /* ---- renaming: double-click a label, or its pencil ---- */
   const [editKey, setEditKey] = useState<string | null>(null);
   const [editVal, setEditVal] = useState('');
-  const labelOf = (key: string, base: string) => labels[key] ?? base;
   const startEdit = (key: string, cur: string) => { setEditKey(key); setEditVal(cur); };
   const commitEdit = () => {
     if (!editKey) return;
     const v = editVal.replace(/\s+/g, ' ').trim();
-    if (v && v !== labels[editKey]) patchLayout({ labels: { ...labels, [editKey]: v } });
+    if (v && v !== lineOf.get(editKey)?.label) fsli.change({ lines: [{ lineKey: editKey, label: v }] });
     setEditKey(null);
   };
 
@@ -814,7 +899,7 @@ function FsliMapping({
   };
   const [mapQ, setMapQ] = useState('');
   const mf = mapQ.trim().toLowerCase();
-  const chipMatch = (id: string) => !mf || `${id} ${CATALOG_NAME[id] ?? ''}`.toLowerCase().includes(mf);
+  const chipMatch = (id: string) => !mf || about(id).toLowerCase().includes(mf);
   const visible = (n: Node): boolean =>
     !mf ? true : n.kind === 'sub' ? false : n.kind === 'leaf' ? (map[n.key] ?? []).some(chipMatch) : n.kids.some(visible);
 
@@ -849,13 +934,13 @@ function FsliMapping({
       </>
     );
 
-  const arrows = (parentKey: string, keys: string[], key: string, text: string, stacked: boolean) => {
+  const arrows = (keys: string[], key: string, text: string, stacked: boolean) => {
     const i = keys.indexOf(key);
     const up = i > 0;
     const dn = i >= 0 && i < keys.length - 1;
     const btn = (on: boolean, dir: -1 | 1) => (
       <button
-        type="button" className="fc-btn" disabled={!on} onClick={move(parentKey, keys, key, dir)}
+        type="button" className="fc-btn" disabled={!on} onClick={move(keys, key, dir)}
         title={dir < 0 ? `Promote — move “${text}” up` : `Demote — move “${text}” down`}
         aria-label={dir < 0 ? `Move ${text} up` : `Move ${text} down`}
         style={{
@@ -875,13 +960,13 @@ function FsliMapping({
   };
 
   const rows: React.ReactNode[] = [];
-  const walk = (nodes: Node[], depth: number, parentKey: string) => {
-    const { list, subs, keys } = orderChildren(nodes, parentKey);
+  const walk = (nodes: Node[], depth: number) => {
+    const { list, subs, keys } = orderChildren(nodes);
     [...list, ...subs].forEach((n) => {
       if (!visible(n)) return;
 
       if (n.kind === 'sub') {
-        const text = labelOf(n.key, n.label);
+        const text = n.label;
         rows.push(
           <div key={n.key} style={{ display: 'flex', alignItems: 'stretch', borderBottom: '1px solid #DFE3EC', background: 'rgba(219,224,235,.45)' }}>
             <div style={{ flex: 'none', width: `${colW}px`, boxSizing: 'border-box', display: 'flex', alignItems: 'center', gap: '6px', padding: `8px 8px 8px ${pad(depth)}px` }}>
@@ -895,7 +980,7 @@ function FsliMapping({
         return;
       }
 
-      const text = labelOf(n.key, n.label);
+      const text = n.label;
 
       if (n.kind === 'grp') {
         const isCol = !mf && collapsed[n.key] === true;
@@ -912,11 +997,11 @@ function FsliMapping({
               {label(n.key, text, { fontSize: depth === 0 ? '13.5px' : '12.5px', fontWeight: 700, color: '#232C42' })}
             </div>
             <div style={{ flex: 1, minWidth: 0, display: 'flex', alignItems: 'center', justifyContent: 'flex-end', padding: '0 12px', borderLeft: `3px solid ${DIVIDER}40` }}>
-              {arrows(parentKey, keys, n.key, text, false)}
+              {arrows(keys, n.key, text, false)}
             </div>
           </div>,
         );
-        if (!isCol) walk(n.kids, depth + 1, n.key);
+        if (!isCol) walk(n.kids, depth + 1);
         return;
       }
 
@@ -924,18 +1009,18 @@ function FsliMapping({
       const ids = map[n.key] ?? [];
       const shown = mf ? ids.filter(chipMatch) : ids;
       const isOver = over === n.key;
-      const leafCls: 'mon' | 'non' = mon[n.key] === 'non' ? 'non' : 'mon';
+      const leafCls: 'mon' | 'non' = lineOf.get(n.key)?.monetary === false ? 'non' : 'mon';
       const LM = MON_META[leafCls];
       rows.push(
         <div key={n.key} style={{ display: 'flex', alignItems: 'stretch', borderBottom: '1px solid #DFE3EC', ...(isOver ? { background: 'rgba(59,130,246,.08)' } : null) }}>
           <div style={{ flex: 'none', width: `${colW}px`, boxSizing: 'border-box', display: 'flex', alignItems: 'center', gap: '6px', padding: `8px 8px 8px ${pad(depth)}px` }}>
             <button
-              type="button" className="fc-btn" onClick={() => setMon((x) => ({ ...x, [n.key]: MON_NEXT[leafCls] }))}
+              type="button" className="fc-btn" onClick={() => fsli.change({ lines: [{ lineKey: n.key, monetary: MON_NEXT[leafCls] === 'mon' }] })}
               title={LM[2]} aria-label={LM[0]}
               style={{ flex: 'none', width: '11px', height: '11px', borderRadius: '50%', background: LM[1], boxShadow: `inset 0 1px 1px rgba(255,255,255,.5),0 0 0 3px ${LM[1]}1F` }}
             />
             {label(n.key, text, { fontSize: '12px', fontWeight: 600, color: '#414B62' })}
-            {arrows(parentKey, keys, n.key, text, true)}
+            {arrows(keys, n.key, text, true)}
           </div>
 
           {/* drop zone — the mapped COAs column */}
@@ -951,15 +1036,17 @@ function FsliMapping({
             }}
           >
             {shown.map((id) => {
-              const cur: 'mon' | 'non' = coaMon[id] ?? leafCls;
+              const own = mappingOf.get(id)?.monetary ?? null;
+              const cur: 'mon' | 'non' = own === null ? leafCls : own ? 'mon' : 'non';
               const CM = MON_META[cur];
-              const ovr = !!coaMon[id] && coaMon[id] !== leafCls;
+              const ovr = cur !== leafCls;
+              const acc = accountOf.get(id);
               return (
                 <span
                   key={id} draggable
                   onDragStart={() => setDrag(id)}
                   onDragEnd={() => { setDrag(null); setOver(null); }}
-                  title={`${id}  ·  ${CATALOG_NAME[id]}`}
+                  title={about(id)}
                   style={{
                     display: 'inline-flex', alignItems: 'center', gap: '7px', cursor: 'grab', maxWidth: '100%', overflow: 'hidden',
                     padding: '4px 5px 4px 8px', borderRadius: '8px', background: '#ECEFF6',
@@ -973,21 +1060,17 @@ function FsliMapping({
                     onClick={(e) => {
                       e.stopPropagation();
                       const nx = MON_NEXT[cur];
-                      setCoaMon((m2) => {
-                        const next = { ...m2 };
-                        if (nx === leafCls) delete next[id];
-                        else next[id] = nx;
-                        return next;
-                      });
+                      setAccountMonetary(id, nx === leafCls ? null : nx === 'mon');
                     }}
-                    title={`${CM[0]} — ${CATALOG_NAME[id]}. Click to switch to ${MON_META[MON_NEXT[cur]][0].toLowerCase()}.${ovr ? ' Overrides the line item classification.' : ''}`}
+                    title={`${CM[0]} — ${acc?.description ?? id}. Click to switch to ${MON_META[MON_NEXT[cur]][0].toLowerCase()}.${ovr ? ' Overrides the line item classification.' : ''}`}
                     style={{
                       flex: 'none', boxSizing: 'border-box', width: '11px', height: '11px', borderRadius: '50%', background: CM[1],
                       ...(ovr ? { boxShadow: `0 0 0 2px #fff,0 0 0 3.5px ${CM[1]}`, marginRight: '2px' } : { boxShadow: 'inset 0 1px 1px rgba(255,255,255,.5)' }),
                     }}
                   />
                   <b style={{ flex: 'none', fontWeight: 700, color: '#232C42' }}>{id}</b>
-                  <span style={{ flex: 1, minWidth: 0, color: '#65708C', overflow: 'hidden', textOverflow: 'ellipsis' }}>{CATALOG_NAME[id]}</span>
+                  <span style={{ flex: 1, minWidth: 0, color: '#65708C', overflow: 'hidden', textOverflow: 'ellipsis' }}>{acc?.description}</span>
+                  {acc?.bu && <span style={{ flex: 'none', fontSize: '10px', color: '#8A93A8' }}>{acc.bu}</span>}
                   <button
                     type="button" className="fc-btn" onClick={(e) => { e.stopPropagation(); assign(id, null); }} title="Unmap this account"
                     style={{ flex: 'none', width: '16px', height: '16px', borderRadius: '5px', color: '#9AA3BA', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', fontSize: '12px', lineHeight: 1 }}
@@ -1005,19 +1088,24 @@ function FsliMapping({
       );
     });
   };
-  walk(FSLI_TREE, 0, 'root');
+  walk(tree, 0);
 
   /* ---- confirm mappings — every account must sit under a line item first ---- */
-  const unmappedCount = CATALOG.length - mapped.size;
+  const unmappedCount = fsli.unmapped?.length ?? 0;
+  const confirmedAt = data?.confirmedAt
+    ? new Date(data.confirmedAt).toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' })
+    : null;
   const [confirmMsg, setConfirmMsg] = useState<string | null>(null);
   useDismissOnClick(!!confirmMsg, () => setConfirmMsg(null));
   const confirm = () => {
+    if (!data) return;
+    if (!data.accounts.length) { setConfirmMsg('There are no trial balance accounts to map in this period.'); return; }
     if (unmappedCount > 0) {
       setConfirmMsg(`${unmappedCount} account${unmappedCount === 1 ? ' is' : 's are'} still unmapped — map every COA before confirming.`);
       return;
     }
     setConfirmMsg(null);
-    setLayout({ ...layout, confirmed: { by: confirmBy, at: new Date().toLocaleString([], { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) } });
+    fsli.change({ confirmedBy: confirmBy });
   };
 
   return (
@@ -1058,24 +1146,24 @@ function FsliMapping({
               <span style={{ width: '8px', height: '8px', borderRadius: '50%', background: MON_META.non[1] }} />
               Non-monetary
             </span>
-            {Object.keys(coaMon).length > 0 && <span style={{ color: '#3B5BDB' }}>{Object.keys(coaMon).length} account overrides</span>}
+            {forAll.some((m) => m.monetary !== null) && <span style={{ color: '#3B5BDB' }}>{forAll.filter((m) => m.monetary !== null).length} account overrides</span>}
           </span>
           <div style={{ flex: 1 }} />
           <div
             title="Balance Sheet always leads and the Income Statement follows. IFRS presents non-current before current; US GAAP presents current first."
             style={{ display: 'inline-flex', alignItems: 'center', gap: '3px', padding: '3px', borderRadius: '9px', background: '#E4E8F0', boxShadow: 'inset 2px 2px 5px rgba(166,175,195,.45),inset -2px -2px 5px rgba(255,255,255,.9)' }}
           >
-            {(['usgaap', 'ifrs'] as const).map((k) => (
+            {(['US_GAAP', 'IFRS'] as const).map((k) => (
               <button
                 key={k} type="button" className="fc-h fc-btn" aria-pressed={fw === k}
-                // a framework switch restores its standard order — BS first, IS second
-                onClick={() => { if (fw !== k) patchLayout({ fw: k, order: {} }); }}
+                // each framework has its own headings and mapping
+                onClick={() => { fsli.setFramework(k); setSel([]); setAnchor(null); setConfirmMsg(null); }}
                 style={{
                   height: '24px', padding: '0 11px', borderRadius: '7px', fontSize: '11px', fontWeight: 700,
                   ...(fw === k ? { background: 'linear-gradient(145deg,#3B82F6,#2563EB)', color: '#fff' } : { color: '#7A84A0' }),
                 }}
               >
-                {k === 'usgaap' ? 'US GAAP' : 'IFRS'}
+                {k === 'US_GAAP' ? 'US GAAP' : 'IFRS'}
               </button>
             ))}
           </div>
@@ -1085,20 +1173,20 @@ function FsliMapping({
             onClick={() => {
               const all: Record<string, boolean> = {};
               const w = (ns: Node[]) => ns.forEach((n) => { if (n.kind === 'grp') { all[n.key] = true; w(n.kids); } });
-              w(FSLI_TREE);
+              w(tree);
               setCollapsed(all);
             }}
             style={{ ...SOFT_BTN, height: '28px', color: '#3B5BDB' }}
           >
             － Collapse
           </button>
-          {layout.confirmed ? (
+          {data?.confirmedBy ? (
             <span
-              title={`Confirmed by ${layout.confirmed.by} · ${layout.confirmed.at}. Any change to the mapping or hierarchy re-opens it.`}
+              title={`Confirmed by ${data.confirmedBy} · ${confirmedAt}. Any change to the mapping or hierarchy re-opens it.`}
               style={{ display: 'inline-flex', alignItems: 'center', gap: '7px', height: '32px', padding: '0 14px', borderRadius: '9px', fontSize: '12px', fontWeight: 700, color: '#15803D', background: 'rgba(21,128,61,.1)', border: '1px solid rgba(21,128,61,.3)' }}
             >
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round"><path d="M20 6L9 17l-5-5" /></svg>
-              Mappings confirmed · {layout.confirmed.at}
+              Mappings confirmed · {confirmedAt}
             </span>
           ) : (
             <button
@@ -1112,7 +1200,14 @@ function FsliMapping({
           )}
         </div>
 
-        {confirmMsg && !layout.confirmed && (
+        {fsli.saveError && (
+          <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: '10px', margin: '0 18px 12px', padding: '8px 12px', borderRadius: '10px', background: 'rgba(180,35,24,.08)', border: '1px solid rgba(180,35,24,.3)', fontSize: '11.5px', fontWeight: 600, color: '#B42318' }}>
+            <span style={{ flex: 1 }}>Not saved — {fsli.saveError}</span>
+            <button type="button" className="fc-btn" onClick={fsli.dismissSaveError} style={{ fontSize: '11px', fontWeight: 700, color: '#B42318' }}>Dismiss</button>
+          </div>
+        )}
+
+        {confirmMsg && !data?.confirmedBy && (
           <div role="alert" style={{ display: 'flex', alignItems: 'center', gap: '10px', margin: '0 18px 12px', padding: '8px 12px', borderRadius: '10px', background: 'rgba(245,158,11,.12)', border: '1px solid rgba(217,119,6,.35)', fontSize: '11.5px', fontWeight: 600, color: '#92400E' }}>
             <span style={{ flex: 1 }}>{confirmMsg}</span>
             <button type="button" className="fc-btn" onClick={() => setConfirmMsg(null)} style={{ fontSize: '11px', fontWeight: 700, color: '#B45309' }}>Dismiss</button>
@@ -1140,6 +1235,11 @@ function FsliMapping({
         </div>
         <div style={{ flex: 1, minHeight: 0, overflowY: 'auto', overflowX: 'hidden' }}>
           {rows}
+          {!data && (
+            <div role={fsli.loadError ? 'alert' : 'status'} style={{ padding: '30px', textAlign: 'center', fontSize: '12px', color: fsli.loadError ? '#B42318' : '#7A84A0' }}>
+              {fsli.loadError ? `Could not load the FSLI mapping — ${fsli.loadError}` : 'Loading the FSLI hierarchy…'}
+            </div>
+          )}
           {mf && rows.length === 0 && (
             <div style={{ padding: '24px', textAlign: 'center', fontSize: '11.5px', color: '#7A84A0', fontStyle: 'italic' }}>No mapped account matches “{mapQ}”.</div>
           )}
@@ -1220,17 +1320,18 @@ function FsliMapping({
           )}
         </div>
         <div style={{ flex: 1, minHeight: 0, overflow: 'auto', padding: '10px 12px 16px', display: 'flex', flexDirection: 'column', gap: '5px' }}>
-          {pool.map(([code, name]) => {
+          {pool.map(({ lcoa: code, description, bu }) => {
             const selected = sel.includes(code);
             return (
               <div
                 key={code}
                 draggable
                 onClick={onTileClick(code)}
+                title={about(code)}
                 onDragStart={() => { if (!selected) { setSel([code]); setAnchor(code); } setDrag(code); }}
                 onDragEnd={() => { setDrag(null); setOver(null); }}
                 style={{
-                  userSelect: 'none', cursor: 'grab', display: 'flex', alignItems: 'baseline', gap: '8px',
+                  userSelect: 'none', cursor: 'grab', display: 'flex', flexShrink: 0, alignItems: 'baseline', gap: '8px',
                   padding: '8px 11px', borderRadius: '9px',
                   ...(selected
                     ? { background: '#DCE7FB', border: '1px solid #3B82F6', boxShadow: '0 0 0 1px rgba(59,130,246,.4)' }
@@ -1241,15 +1342,16 @@ function FsliMapping({
                 }}
               >
                 <span style={{ flex: 'none', fontSize: '10px', fontWeight: 700, color: selected ? '#1D4ED8' : '#0F766E' }}>{code}</span>
-                <span style={{ flex: 1, minWidth: 0, fontSize: '10.5px', color: '#65708C', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                  {name}
+                <span style={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column', gap: '2px' }}>
+                  <span style={{ fontSize: '10.5px', color: '#65708C', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{description}</span>
+                  {bu && <span style={{ fontSize: '9.5px', color: '#9AA3BA', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{bu}</span>}
                 </span>
               </div>
             );
           })}
           {pool.length === 0 && (
             <div style={{ padding: '30px 8px', textAlign: 'center', fontSize: '11.5px', color: '#15803D', fontStyle: 'italic' }}>
-              Every account is mapped.
+              {!data ? '' : poolQ ? 'No account matches.' : data.accounts.length ? 'Every account is mapped.' : 'No trial balance accounts in this period yet.'}
             </div>
           )}
         </div>
@@ -1264,15 +1366,12 @@ function FsliMapping({
 
 export default function FinancialDataLayer() {
   const [tab, setTab] = useState<'tb' | 'je' | 'fsli'>('tb');
-  const [map, setMap] = useState<Record<string, string[]>>(DEFAULT_MAP);
-  const [fsliLayout, setFsliLayout] = useState<FsliLayout>(FSLI_LAYOUT0);
   const { periodId, currentUser } = useApp();
   // uploads are saved to the selected project period; the queue lives here so it outlives the tab
   const tbUp = useTbUploads(periodId, currentUser.name);
   const journal = useJournal();
-
-  const mappedCount = new Set(Object.values(map).flat()).size;
-  const unmapped = CATALOG.length - mappedCount;
+  // reloaded after an upload, which can bring new accounts to map
+  const fsli = useFsliMapping(periodId, tbUp.savedTick);
 
   const seg = (active: boolean): React.CSSProperties => ({
     display: 'inline-flex', alignItems: 'center', gap: '7px', padding: '8px 18px', borderRadius: '10px',
@@ -1308,9 +1407,9 @@ export default function FinancialDataLayer() {
         </div>
       )}
 
-      {tab === 'tb' && <TrialBalanceTab onOpenFsli={() => setTab('fsli')} unmapped={unmapped} up={tbUp} />}
+      {tab === 'tb' && <TrialBalanceTab onOpenFsli={() => setTab('fsli')} unmapped={fsli.unmapped?.length ?? null} mapping={{ accounts: fsli.data?.accounts.length ?? null, framework: fsli.framework === 'IFRS' ? 'IFRS' : 'US GAAP', error: fsli.loadError }} up={tbUp} />}
       {tab === 'je' && <JournalEntriesTab store={journal} />}
-      {tab === 'fsli' && <FsliMapping onBack={() => setTab('tb')} map={map} setMap={setMap} layout={fsliLayout} setLayout={setFsliLayout} />}
+      {tab === 'fsli' && <FsliMapping onBack={() => setTab('tb')} fsli={fsli} />}
     </div>
   );
 }

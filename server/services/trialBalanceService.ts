@@ -1,4 +1,4 @@
-import type { TrialBalance, TrialBalanceLine, TrialBalanceSummary } from '../../shared/trialBalance';
+import { entityNotFound, TenantPeriod, TrialBalance, TrialBalanceLine, TrialBalanceSummary } from '../../shared/trialBalance';
 import { pool, withTransaction } from '../db/pool';
 import { badRequest, conflict, notFound, translateDbError } from '../errors';
 import { LegalEntityRepository } from '../repositories/legalEntityRepository';
@@ -13,6 +13,8 @@ import { TrialBalanceRepository } from '../repositories/trialBalanceRepository';
 const MAX_LINES = 100_000;
 const TB_PERIOD = /^(\d{4}-(0[1-9]|1[0-2])|\d{4}-Q[1-4]|\d{4}-H[12]|FY\d{4})$/;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** every ISO 4217 currency code */
+const CURRENCIES = new Set((Intl as unknown as { supportedValuesOf: (key: 'currency') => string[] }).supportedValuesOf('currency'));
 /** amounts are kept to the cent */
 const cents = (n: number) => Math.round(n * 100) / 100;
 
@@ -53,10 +55,14 @@ function parseLine(raw: unknown, i: number): TrialBalanceLine {
   const net = amount ?? (debit !== null || credit !== null ? (debit ?? 0) - (credit ?? 0) : null);
   if (net === null) throw badRequest(`${where}: an amount (or debit / credit) is required`);
 
+  const currency = optText(raw, 'currency', 3, where)?.toUpperCase() ?? null;
+  if (currency && !CURRENCIES.has(currency)) throw badRequest(`${where}: “${currency}” is not a currency code`);
+
   return {
     lcoa,
     description: optText(raw, 'description', 200, where),
     bu: optText(raw, 'bu', 100, where),
+    currency,
     amount: cents(net),
   };
 }
@@ -82,6 +88,17 @@ export class TrialBalanceService {
   async list(periodId: string, filter: { leCode?: string; tbPeriod?: string } = {}, withLines = false): Promise<TrialBalanceSummary[] | TrialBalance[]> {
     try {
       return withLines ? await this.repo.listWithLines(pool, periodId, filter) : await this.repo.list(pool, periodId, filter);
+    } catch (e) {
+      throw translateDbError(e);
+    }
+  }
+
+  /** the periods of this period's tenant, itself included */
+  async tenantPeriods(periodId: string): Promise<TenantPeriod[]> {
+    try {
+      const periods = await this.repo.tenantPeriods(pool, periodId);
+      if (!periods.length) throw notFound('Project period not found');
+      return periods;
     } catch (e) {
       throw translateDbError(e);
     }
@@ -125,7 +142,7 @@ export class TrialBalanceService {
         if (!status) throw notFound('Project period not found');
         if (status === 'LOCKED') throw conflict('This period is locked — its trial balances cannot be changed');
         if (!(await this.entities.findByCode(tx, periodId, leCode))) {
-          throw badRequest(`LE Code “${leCode}” is not in this period's Legal Entity Master`);
+          throw badRequest(entityNotFound(leCode, lines.map((l) => l.description)));
         }
         return this.repo.upsert(tx, periodId, {
           leCode,

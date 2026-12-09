@@ -52,6 +52,8 @@ export function toTrialBalanceSummary(t: TrialBalanceFacts): TrialBalanceStageSu
     lastUploadedAt: t.lastUploadedAt,
     coveragePct,
     status,
+    fsli: t.framework && t.accounts ? { framework: t.framework, accounts: t.accounts, unmapped: t.unmappedAccounts } : null,
+    blockers: t.activeEntities || t.tbCount ? t.outOfBalance + Math.max(0, t.activeEntities - t.entitiesWithTb) : null,
   };
 }
 

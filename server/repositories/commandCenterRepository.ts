@@ -1,7 +1,7 @@
 import type { Queryable } from '../db/pool';
 
 /**
- * Data layer for the Command Center. Reads legal_entity_master and engagement_config and returns
+ * Data layer for the Command Center. Reads the entity master, configuration, trial balances and FSLI mapping and returns
  * raw facts (counts, depth, timestamps) aggregated in SQL. SQL only — statuses and percentages
  * are worked out in server/services/commandCenterService.ts.
  */
@@ -91,11 +91,18 @@ export type TrialBalanceFacts = {
   tbPeriods: string[];
   /** latest upload, ISO timestamp */
   lastUploadedAt: string | null;
+  /** the FSLI framework of the period's reporting framework; null when it has no hierarchy (e.g. Ind AS) */
+  framework: 'US_GAAP' | 'IFRS' | null;
+  /** distinct accounts in the period's trial balances */
+  accounts: number;
+  /** of those, how many are not mapped to a line item under that framework */
+  unmappedAccounts: number;
 };
 
 type TbRow = {
   active_entities: number; entities_with_tb: number; tb_count: number; out_of_balance: number;
   tb_periods: string[] | null; last_uploaded_at: Date | null;
+  framework: TrialBalanceFacts['framework']; accounts: number; unmapped_accounts: number;
 };
 
 const TB_FACTS_SQL = `
@@ -107,7 +114,22 @@ WITH
        AND (disposal_date IS NULL OR disposal_date > current_date)
   ),
   tb AS (
-    SELECT le_code, tb_period, is_balanced, updated_at FROM trial_balance_master WHERE period_id = $1
+    SELECT le_code, tb_period, is_balanced, updated_at, lines FROM trial_balance_master WHERE period_id = $1
+  ),
+  fw AS (
+    SELECT CASE upper(replace(replace(reporting_framework, ' ', ''), '_', ''))
+             WHEN 'IFRS' THEN 'IFRS' WHEN 'USGAAP' THEN 'US_GAAP' END AS framework
+      FROM project_details WHERE period_id = $1
+  ),
+  account AS (
+    SELECT DISTINCT l.line ->> 'lcoa' AS lcoa FROM tb CROSS JOIN LATERAL jsonb_array_elements(tb.lines) AS l (line)
+  ),
+  mapped AS (
+    SELECT m.lcoa
+      FROM fsli_mapping_details s
+      JOIN fw ON fw.framework = s.framework
+      JOIN coa_mapping_details m ON m.set_id = s.set_id AND m.le_code IS NULL
+     WHERE s.period_id = $1
   )
 SELECT
   (SELECT count(*)::int FROM active)                                                        AS active_entities,
@@ -115,7 +137,10 @@ SELECT
   (SELECT count(*)::int FROM tb)                                                            AS tb_count,
   (SELECT count(*)::int FROM tb WHERE NOT is_balanced)                                      AS out_of_balance,
   (SELECT array_agg(DISTINCT tb_period ORDER BY tb_period) FROM tb)                         AS tb_periods,
-  (SELECT max(updated_at) FROM tb)                                                          AS last_uploaded_at
+  (SELECT max(updated_at) FROM tb)                                                          AS last_uploaded_at,
+  (SELECT framework FROM fw)                                                                AS framework,
+  (SELECT count(*)::int FROM account)                                                       AS accounts,
+  (SELECT count(*)::int FROM account WHERE lcoa NOT IN (SELECT lcoa FROM mapped))           AS unmapped_accounts
 `;
 
 export class CommandCenterRepository {
@@ -129,6 +154,9 @@ export class CommandCenterRepository {
       outOfBalance: r.out_of_balance,
       tbPeriods: r.tb_periods ?? [],
       lastUploadedAt: r.last_uploaded_at ? r.last_uploaded_at.toISOString() : null,
+      framework: r.framework,
+      accounts: r.accounts,
+      unmappedAccounts: r.unmapped_accounts,
     };
   }
 
