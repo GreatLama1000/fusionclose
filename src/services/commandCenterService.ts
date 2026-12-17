@@ -93,8 +93,16 @@ export function setupRows(s: EngagementSetupSummary): SetupRowView[] {
 /* ------------------------- financial data layer stage ------------------------- */
 
 export type TbStageView = {
-  /** "2 / 7" — active entities with a trial balance out of active entities */
+  /** "2 / 7" — active entities with a trial balance out of active entities; blank with no entities */
   submitted: string;
+  /** open blockers; blank when there is nothing to check */
+  blockers: string;
+  blockerCount: number | null;
+  /** hover text: what the blockers are */
+  blockerDetail: string;
+  /** the card's FSLI Mapping row; blank when there is nothing to map */
+  fsliValue: string;
+  fsliTone: SetupRowView['tone'];
   /** value for the card's Trial Balance row, e.g. "2 / 7 · 1 unbalanced" */
   rowValue: string;
   tone: SetupRowView['tone'];
@@ -110,13 +118,25 @@ export type TbStageView = {
 /** what the Command Center shows for Stage 2's trial balances */
 export function tbStageView(s: EngagementSetupSummary): TbStageView {
   const t = s.trialBalances;
-  const submitted = `${t.entitiesWithTb} / ${t.activeEntities}`;
+  const submitted = t.activeEntities ? `${t.entitiesWithTb} / ${t.activeEntities}` : '';
+  const missing = Math.max(0, t.activeEntities - t.entitiesWithTb);
+  const blockerDetail = [
+    t.outOfBalance ? `${t.outOfBalance} trial balance${t.outOfBalance === 1 ? '' : 's'} out of balance` : '',
+    missing ? `${missing} entit${missing === 1 ? 'y' : 'ies'} without a trial balance` : '',
+  ].filter(Boolean).join(' · ');
+  const fsli = t.fsli;
+  const framework = fsli?.framework === 'US_GAAP' ? 'US GAAP' : 'IFRS';
   const unbalanced = t.outOfBalance ? ` · ${t.outOfBalance} unbalanced` : '';
   const tone: SetupRowView['tone'] = t.outOfBalance ? 'bad' : t.status === 'Complete' ? 'good' : t.tbCount ? 'warn' : 'idle';
   const periods = t.tbPeriods.length ? `TB periods: ${t.tbPeriods.join(', ')}` : 'No trial balances uploaded yet';
   const when = t.lastUploadedAt ? ` · last upload ${new Date(t.lastUploadedAt).toLocaleString()}` : '';
   return {
     submitted,
+    blockers: t.blockers === null ? '' : String(t.blockers),
+    blockerCount: t.blockers,
+    blockerDetail,
+    fsliValue: !fsli ? '' : fsli.unmapped ? `${fsli.unmapped} unmapped · ${framework}` : `All mapped · ${framework}`,
+    fsliTone: !fsli ? 'idle' : fsli.unmapped ? 'warn' : 'good',
     rowValue: `${submitted}${unbalanced}`,
     tone,
     footLeft: t.tbCount ? `${t.coveragePct}% of entities loaded` : 'No trial balances yet',

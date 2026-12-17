@@ -1,4 +1,4 @@
-import type { TrialBalance, TrialBalanceLine, TrialBalanceSummary } from '../../shared/trialBalance';
+import type { TenantPeriod, TrialBalance, TrialBalanceLine, TrialBalanceSummary } from '../../shared/trialBalance';
 import type { Queryable } from '../db/pool';
 
 /**
@@ -81,13 +81,18 @@ export class TrialBalanceRepository {
     return rows[0] ? toTrialBalance(rows[0]) : null;
   }
 
-  /** insert, or replace the lines and totals of the entity's TB for that TB period (bumping `version`) */
+  /**
+   * insert, or replace the lines and totals of the entity's TB for that TB period (bumping `version`).
+   * `tenant_id` is taken from the period's project_details row.
+   */
   async upsert(db: Queryable, periodId: string, t: TrialBalanceWrite): Promise<TrialBalance> {
     const { rows } = await db.query<Row>(
       `INSERT INTO trial_balance_master
-         (period_id, le_code, tb_period, lines, line_count, total_debit, total_credit, net_amount, is_balanced,
-          source_file, uploaded_by)
-       VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9, $10, $11)
+         (tenant_id, period_id, le_code, tb_period, lines, line_count, total_debit, total_credit, net_amount,
+          is_balanced, source_file, uploaded_by)
+       SELECT tenant_id, period_id, $2, $3, $4::jsonb, $5::integer, $6::numeric, $7::numeric, $8::numeric,
+              $9::boolean, $10, $11
+         FROM project_details WHERE period_id = $1
        ON CONFLICT ON CONSTRAINT trial_balance_master_entity_period_uq DO UPDATE SET
          lines = EXCLUDED.lines, line_count = EXCLUDED.line_count, total_debit = EXCLUDED.total_debit,
          total_credit = EXCLUDED.total_credit, net_amount = EXCLUDED.net_amount, is_balanced = EXCLUDED.is_balanced,
@@ -107,6 +112,19 @@ export class TrialBalanceRepository {
       [periodId, tbId],
     );
     return (rowCount ?? 0) > 0;
+  }
+
+  /** every project period of the tenant that owns this period, newest first */
+  async tenantPeriods(db: Queryable, periodId: string): Promise<TenantPeriod[]> {
+    const { rows } = await db.query<{ period_id: string; duration: string; start_month: string; end_month: string }>(
+      `SELECT period_id, duration, to_char(period_start, 'YYYY-MM') AS start_month,
+              to_char(period_end, 'YYYY-MM') AS end_month
+         FROM project_details
+        WHERE tenant_id = (SELECT tenant_id FROM project_details WHERE period_id = $1)
+        ORDER BY period_end DESC, period_start DESC`,
+      [periodId],
+    );
+    return rows.map((r) => ({ periodId: r.period_id, duration: r.duration, startMonth: r.start_month, endMonth: r.end_month }));
   }
 
   /** the project period's status (OPEN / SOFT_CLOSED / LOCKED), or null when the period does not exist */

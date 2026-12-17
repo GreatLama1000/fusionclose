@@ -2,6 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http';
 import { AppError, badRequest, notFound } from '../errors';
 import { CommandCenterService } from '../services/commandCenterService';
 import { EngagementConfigService } from '../services/engagementConfigService';
+import { FsliMappingService } from '../services/fsliMappingService';
 import { LegalEntityService } from '../services/legalEntityService';
 import { TrialBalanceService } from '../services/trialBalanceService';
 import { WorkspaceService } from '../services/workspaceService';
@@ -17,6 +18,7 @@ const configs = new EngagementConfigService();
 const commandCenter = new CommandCenterService();
 const workspace = new WorkspaceService();
 const trialBalances = new TrialBalanceService();
+const fsliMappings = new FsliMappingService();
 
 const MAX_BODY = 5 * 1024 * 1024;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -55,7 +57,7 @@ async function route(req: IncomingMessage, res: ServerResponse) {
   }
 
   // everything else is scoped to one project period: /api/v1/periods/:periodId/(entities|configs|summary)
-  const m = /^\/api\/v1\/periods\/([^/]+)\/(entities|configs|summary|logo|trial-balances)(?:\/([^/]+))?$/.exec(url.pathname);
+  const m = /^\/api\/v1\/periods\/([^/]+)\/(entities|configs|summary|logo|trial-balances|tenant-periods|fsli-mapping)(?:\/([^/]+))?$/.exec(url.pathname);
   if (!m) throw notFound('No such route');
   const [, periodId, resource, rawCode] = m;
   if (!UUID.test(periodId)) throw badRequest('Period id must be a UUID');
@@ -90,6 +92,14 @@ async function route(req: IncomingMessage, res: ServerResponse) {
       if (method === 'GET') return send(res, 200, await trialBalances.get(periodId, code));
       if (method === 'DELETE') return void (await trialBalances.remove(periodId, code), send(res, 204));
     }
+  }
+  // FSLI mapping screen: GET ?framework=US_GAAP|IFRS loads it, PUT saves it
+  if (resource === 'fsli-mapping' && !code) {
+    if (method === 'GET') return send(res, 200, await fsliMappings.load(periodId, url.searchParams.get('framework') ?? 'US_GAAP'));
+    if (method === 'PUT') return send(res, 200, await fsliMappings.save(periodId, await readJson(req)));
+  }
+  if (resource === 'tenant-periods' && !code && method === 'GET') {
+    return send(res, 200, await trialBalances.tenantPeriods(periodId));
   }
   if (resource === 'summary' && !code && method === 'GET') {
     return send(res, 200, await commandCenter.setupSummary(periodId));

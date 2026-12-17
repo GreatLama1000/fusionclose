@@ -1,4 +1,4 @@
-import type { SaveTrialBalanceInput, TrialBalance, TrialBalanceSummary } from '../../shared/trialBalance';
+import type { SaveTrialBalanceInput, TenantPeriod, TrialBalance, TrialBalanceSummary } from '../../shared/trialBalance';
 import { request } from './engagementSetupClient';
 
 /** HTTP client for the trial balance master (server/services/trialBalanceService.ts). */
@@ -17,6 +17,9 @@ export const trialBalanceApi = {
   /** a period's trial balances with every line — what the Trial Balance grid shows */
   listWithLines: (periodId: string, signal?: AbortSignal) =>
     request<TrialBalance[]>(`${base(periodId)}?include=lines`, { signal }),
+  /** every project period of this period's tenant, newest first */
+  tenantPeriods: (periodId: string, signal?: AbortSignal) =>
+    request<TenantPeriod[]>(`/periods/${encodeURIComponent(periodId)}/tenant-periods`, { signal }),
   /** one trial balance with its lines */
   get: (periodId: string, tbId: string, signal?: AbortSignal) =>
     request<TrialBalance>(`${base(periodId)}/${encodeURIComponent(tbId)}`, { signal }),

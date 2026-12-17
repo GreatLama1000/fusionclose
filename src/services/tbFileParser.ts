@@ -1,15 +1,31 @@
 import type { SaveTrialBalanceInput } from '../../shared/trialBalance';
+import { CURRENCIES, monthKey } from './tbColumns';
 
 /**
  * Reads a trial balance file (.csv or .xlsx) into account lines grouped by legal entity, ready to be
  * saved through the trial balance API. Columns are found by their header, in any order:
- *   Legal Entity Code · LCOA · Description · Business Unit · Net Amount (or Debit + Credit)
- * A file may hold one entity or several; each becomes its own trial balance.
+ *   Legal Entity Code · LCOA · Description · Business Unit · Currency — all mandatory
+ * then the amounts, either
+ *   one column per month (Jul '26, Aug '26 …), as in the download template; blank cells are allowed, or
+ *   Net Amount (or Debit + Credit) for the one TB period chosen for the file.
+ * A file may hold several entities; each entity (and month) becomes its own trial balance.
  */
 
+/** one account row as read from the file */
+export type ParsedTbRow = {
+  leCode: string; lcoa: string; description: string; bu: string; currency: string;
+  /** amount per month (yyyy-mm); a single-amount file has it under '' */
+  amounts: Record<string, number>;
+};
+
 export type ParsedTbFile = {
-  /** one entry per legal entity, in the order they first appear */
-  entities: { leCode: string; lines: SaveTrialBalanceInput['lines'] }[];
+  /** every account row, in file order — what the review pop-up lists */
+  rows: ParsedTbRow[];
+  /** one trial balance to save: per legal entity, and per month when the file has month columns */
+  balances: { leCode: string; tbPeriod: string | null; lines: SaveTrialBalanceInput['lines'] }[];
+  /** the file's month columns, oldest first; empty when it holds a single amount per account */
+  months: string[];
+  entityCount: number;
   /** account lines read (blank rows not counted) */
   rowCount: number;
 };
@@ -24,6 +40,7 @@ const ALIASES = {
   lcoa: ['localchartofaccountslcoa', 'localchartofaccounts', 'lcoa', 'localaccount', 'accountcode', 'accountno', 'accountnumber', 'glaccount', 'account'],
   desc: ['localaccountdescription', 'accountdescription', 'description', 'accountname'],
   bu: ['businessunitbu', 'businessunit', 'bu'],
+  currency: ['currency', 'currencycode', 'ccy'],
   amount: ['netamount', 'amount', 'balance', 'closingbalance', 'netbalance', 'net', 'value'],
   debit: ['debit', 'debitamount', 'dr'],
   credit: ['credit', 'creditamount', 'cr'],
@@ -107,14 +124,29 @@ export async function parseTbFile(file: File): Promise<ParsedTbFile> {
     col[k] = -1;
     for (const a of ALIASES[k]) { const i = head.indexOf(a); if (i >= 0) { col[k] = i; break; } }
   });
-  const missing: string[] = [];
-  if (col.le < 0) missing.push('Legal Entity Code');
-  if (col.amount < 0 && col.debit < 0 && col.credit < 0) missing.push('Net Amount (or Debit / Credit)');
-  if (missing.length) throw new Error(`Missing column${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}.`);
+  const monthCols = grid[hi]
+    .map((c, i) => ({ month: monthKey(c), i }))
+    .filter((c): c is { month: string; i: number } => c.month !== null)
+    .sort((a, b) => a.month.localeCompare(b.month));
+
+  const required: [ColKey, string][] = [
+    ['le', 'Legal Entity Code'], ['lcoa', 'LCOA'], ['desc', 'Local Account Description'], ['bu', 'Business Unit'], ['currency', 'Currency'],
+  ];
+  const missing = required.filter(([k]) => col[k] < 0).map(([, name]) => name);
+  if (!monthCols.length && col.amount < 0 && col.debit < 0 && col.credit < 0) missing.push('month columns (or Net Amount)');
+  if (missing.length) throw new Error(`Missing column${missing.length > 1 ? 's' : ''}: ${missing.join(', ')}. Start from the TB template.`);
 
   const at = (r: Cell[], k: ColKey) => (col[k] >= 0 ? r[col[k]] : undefined);
   const errors: string[] = [];
-  const byEntity = new Map<string, SaveTrialBalanceInput['lines']>();
+  const balances = new Map<string, ParsedTbFile['balances'][number]>();
+  const entities = new Set<string>();
+  const add = (leCode: string, tbPeriod: string | null, line: SaveTrialBalanceInput['lines'][number]) => {
+    const key = `${leCode}|${tbPeriod}`;
+    const entry = balances.get(key) ?? { leCode, tbPeriod, lines: [] };
+    entry.lines.push(line);
+    balances.set(key, entry);
+  };
+  const rows: ParsedTbRow[] = [];
   let rowCount = 0;
 
   grid.slice(hi + 1).forEach((r, i) => {
@@ -125,27 +157,39 @@ export async function parseTbFile(file: File): Promise<ParsedTbFile> {
     // a total row at the foot ("Total", blank code) is not an account
     if (!lcoa && /total/i.test(r.map(text).join(' '))) return;
     rowCount += 1;
-    const bad: string[] = [];
-    if (!le) bad.push('no Legal Entity Code');
-    if (!lcoa) bad.push('no LCOA');
+    const description = text(at(r, 'desc'));
+    const bu = text(at(r, 'bu'));
+    const currency = text(at(r, 'currency')).toUpperCase();
+    const bad = required.filter(([k]) => !text(at(r, k))).map(([, name]) => `no ${name}`);
+    if (currency && !CURRENCIES.includes(currency)) bad.push(`“${currency}” is not a currency code`);
 
-    let amount: number | null = null;
-    if (col.amount >= 0) {
-      amount = parseAmount(at(r, 'amount'));
-      if (Number.isNaN(amount)) bad.push(`amount “${text(at(r, 'amount'))}” is not a number`);
+    const number = (v: Cell, what: string) => {
+      const n = parseAmount(v);
+      if (Number.isNaN(n)) bad.push(`${what} “${text(v)}” is not a number`);
+      return n;
+    };
+    const amounts: { tbPeriod: string | null; amount: number }[] = [];
+    if (monthCols.length) {
+      monthCols.forEach((m) => {
+        const amount = number(r[m.i], `${text(grid[hi][m.i])} amount`);
+        if (amount !== null) amounts.push({ tbPeriod: m.month, amount });
+      });
     } else {
-      const d = parseAmount(at(r, 'debit'));
-      const c = parseAmount(at(r, 'credit'));
-      if (Number.isNaN(d)) bad.push(`debit “${text(at(r, 'debit'))}” is not a number`);
-      if (Number.isNaN(c)) bad.push(`credit “${text(at(r, 'credit'))}” is not a number`);
-      if (!Number.isNaN(d) && !Number.isNaN(c)) amount = d === null && c === null ? null : (d ?? 0) - (c ?? 0);
+      let amount: number | null;
+      if (col.amount >= 0) amount = number(at(r, 'amount'), 'amount');
+      else {
+        const d = number(at(r, 'debit'), 'debit');
+        const c = number(at(r, 'credit'), 'credit');
+        amount = d === null && c === null ? null : (d ?? 0) - (c ?? 0);
+      }
+      if (amount === null) bad.push('no amount');
+      else amounts.push({ tbPeriod: null, amount });
     }
-    if (amount === null && !bad.length) bad.push('no amount');
     if (bad.length) { errors.push(`line ${line}: ${bad.join(', ')}`); return; }
 
-    const list = byEntity.get(le) ?? [];
-    list.push({ lcoa, description: text(at(r, 'desc')) || null, bu: text(at(r, 'bu')) || null, amount: amount! });
-    byEntity.set(le, list);
+    entities.add(le);
+    rows.push({ leCode: le, lcoa, description, bu, currency, amounts: Object.fromEntries(amounts.map((a) => [a.tbPeriod ?? '', a.amount])) });
+    amounts.forEach((a) => add(le, a.tbPeriod, { lcoa, description, bu, currency, amount: a.amount }));
   });
 
   if (errors.length) {
@@ -153,12 +197,6 @@ export async function parseTbFile(file: File): Promise<ParsedTbFile> {
     throw new Error(`${errors.length} row${errors.length === 1 ? '' : 's'} could not be read — ${shown}${errors.length > 4 ? ` … and ${errors.length - 4} more` : ''}`);
   }
   if (!rowCount) throw new Error('No account lines found under the header.');
-  return { entities: [...byEntity].map(([leCode, lines]) => ({ leCode, lines })), rowCount };
+  if (!balances.size) throw new Error('No amounts found — fill in at least one month.');
+  return { rows, balances: [...balances.values()], months: monthCols.map((m) => m.month), entityCount: entities.size, rowCount };
 }
-
-/** the TB template: header plus two example lines */
-export const TB_TEMPLATE_CSV = [
-  'Legal Entity Code,LCOA,Local Account Description,Business Unit,Net Amount',
-  'DE01,1010,Cash at bank,Treasury,6204000',
-  'DE01,4010,Revenue — goods,Sales,-6204000',
-].join('\n');

@@ -11,6 +11,8 @@ export type TrialBalanceLine = {
   description: string | null;
   /** Business unit */
   bu: string | null;
+  /** ISO 4217 code of the balance, e.g. EUR */
+  currency: string | null;
   /** net balance: positive = debit, negative = credit */
   amount: number;
 };
@@ -36,6 +38,23 @@ export type TrialBalanceSummary = {
   createdAt: string;
   updatedAt: string;
 };
+
+/** one project period of the client, offered on the Trial Balance tab for comparison */
+export type TenantPeriod = {
+  periodId: string;
+  /** 2026-Q3, 2026-H1, FY2025, 2026-09 … */
+  duration: string;
+  /** first and last month the period covers, yyyy-mm */
+  startMonth: string;
+  endMonth: string;
+};
+
+/** "Entity not found: XX01 — Cash at bank, Revenue" — the code with the account descriptions filed under it */
+export function entityNotFound(leCode: string, descriptions: (string | null | undefined)[]): string {
+  const named = [...new Set(descriptions.filter(Boolean))];
+  const more = named.length > 5 ? ` and ${named.length - 5} more` : '';
+  return `Entity not found: ${leCode}${named.length ? ` — ${named.slice(0, 5).join(', ')}${more}` : ''}`;
+}
 
 /** a trial balance with its lines */
 export type TrialBalance = TrialBalanceSummary & { lines: TrialBalanceLine[] };

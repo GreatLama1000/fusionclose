@@ -204,12 +204,12 @@ const STAGES: Stage[] = [
     desc: 'Trial balances, FSLI mapping and journal entries.',
     descColor: '#65708C',
     rows: [
-      { dot: '#F59E0B', label: 'Trial Balance', labelColor: '#414B62', value: '28 / 30', valueColor: '#B45309', valueBold: true },
-      { dot: '#F59E0B', label: 'FSLI Mapping', labelColor: '#414B62', value: '14 unmapped', valueColor: '#B45309', valueBold: true },
-      { dot: '#9AA3BA', label: 'Journal Entries', labelColor: '#414B62', value: '2 drafts', valueColor: '#7A84A0' },
+      { dot: '#F59E0B', label: 'Trial Balance', labelColor: '#414B62', value: '', valueColor: '#B45309', valueBold: true },
+      { dot: '#F59E0B', label: 'FSLI Mapping', labelColor: '#414B62', value: '', valueColor: '#B45309', valueBold: true },
+      { dot: '#9AA3BA', label: 'Journal Entries', labelColor: '#414B62', value: '', valueColor: '#7A84A0' },
     ],
-    bar: { width: '78%', background: 'linear-gradient(90deg,#FBBF24,#F59E0B)' },
-    footLeft: '78% loaded',
+    bar: { width: '0%', background: 'linear-gradient(90deg,#FBBF24,#F59E0B)' },
+    footLeft: '',
     footLeftStyle: { fontSize: '10.5px', fontWeight: 700, color: '#B45309' },
     footRight: 'Resume ›',
     footRightColor: '#B45309',
@@ -604,27 +604,27 @@ function TileCard({ t, badge, onClick }: { t: Omit<Tile, 'badge'>; badge: string
 
 const ROW_DOT: Record<SetupRowView['tone'], string> = { good: '#16A34A', warn: '#F59E0B', idle: '#9AA3BA', bad: '#EF4444' };
 
-/** Engagement Setup card: STAGES[0] is the layout; status, rows and progress come from the summary */
 /**
- * Financial Data Layer card: STAGES[1] is the layout; the Trial Balance row, progress and badge come from
- * the period's trial balances. FSLI Mapping and Journal Entries have no tables yet and keep the design text.
+ * Financial Data Layer card: STAGES[1] is the layout; its values, progress and badge come from the database.
+ * A value with nothing behind it stays blank — Journal Entries have no table yet.
  */
 function tbStage({ summary, loading }: SetupSummaryState): Stage {
   const base = STAGES[1];
+  const blank = (r: StageRow): StageRow => ({ ...r, dot: '#9AA3BA', value: '', valueColor: '#7A84A0', valueBold: false });
   if (!summary) {
     return {
       ...base,
-      rows: base.rows.map((r, i) => (i === 0 ? { ...r, dot: '#9AA3BA', value: loading ? '…' : '—', valueColor: '#7A84A0', valueBold: false } : r)),
-      bar: { ...base.bar, width: '0%' },
+      rows: base.rows.map(blank),
       footLeft: loading ? 'Loading…' : 'Unavailable',
       footLeftStyle: { fontSize: '10.5px', fontWeight: 700, color: '#65708C' },
     };
   }
   const v = tbStageView(summary);
-  const colour = v.tone === 'bad' ? '#B91C1C' : v.tone === 'good' ? '#15803D' : v.tone === 'warn' ? '#B45309' : '#7A84A0';
-  const rows = base.rows.map((r, i) => (i === 0
-    ? { ...r, dot: ROW_DOT[v.tone], value: v.rowValue, valueColor: colour, valueBold: v.tone !== 'idle' }
-    : r));
+  const colour = (tone: SetupRowView['tone']) => (tone === 'bad' ? '#B91C1C' : tone === 'good' ? '#15803D' : tone === 'warn' ? '#B45309' : '#7A84A0');
+  const filled = (r: StageRow, value: string, tone: SetupRowView['tone']): StageRow =>
+    (value ? { ...r, dot: ROW_DOT[tone], value, valueColor: colour(tone), valueBold: tone !== 'idle' } : blank(r));
+  const [tbRow, fsliRow, jeRow] = base.rows;
+  const rows = [filled(tbRow, v.submitted && v.rowValue, v.tone), filled(fsliRow, v.fsliValue, v.fsliTone), blank(jeRow)];
   if (v.status === 'Not started') {
     return {
       ...base,
@@ -639,6 +639,20 @@ function tbStage({ summary, loading }: SetupSummaryState): Stage {
       footRightColor: '#3B5BDB',
     };
   }
+  if (v.status === 'Complete' && v.fsliTone === 'good') {
+    // cleared: the same green as a finished Stage 1
+    const done = STAGES[0];
+    return {
+      ...base,
+      bg: done.bg, border: done.border, hoverBorder: done.hoverBorder, leds: done.leds, badge: done.badge,
+      rows,
+      bar: done.bar,
+      footLeft: v.footLeft,
+      footLeftStyle: done.footLeftStyle,
+      footRight: done.footRight,
+      footRightColor: done.footRightColor,
+    };
+  }
   return {
     ...base,
     rows,
@@ -647,6 +661,7 @@ function tbStage({ summary, loading }: SetupSummaryState): Stage {
   };
 }
 
+/** Engagement Setup card: STAGES[0] is the layout; status, rows and progress come from the summary */
 function setupStage({ summary, loading, error }: SetupSummaryState): Stage {
   const base = STAGES[0];
   if (!summary) {
@@ -711,6 +726,8 @@ export default function CommandCenter() {
   const stages = useMemo(() => [setupStage(setup), tbStage(setup), ...STAGES.slice(2)], [setup]);
   // "TB submitted 2 / 7" — active entities of the selected period with a trial balance
   const tbView = setup.summary ? tbStageView(setup.summary) : null;
+  const blockerCount = tbView?.blockerCount ?? null;
+  const blockerDot = blockerCount === null ? '#9AA3BA' : blockerCount ? '#EF4444' : '#16A34A';
   const tbChipDot = !tbView ? '#9AA3BA' : tbView.tone === 'bad' ? '#EF4444' : tbView.tone === 'good' ? '#16A34A' : tbView.tone === 'warn' ? '#F59E0B' : '#9AA3BA';
   const tenantName = setup.summary?.tenantName ?? (setup.loading ? 'Loading…' : 'Unknown client');
   const entityLabel = setup.summary ? entityCountLabel(setup.summary) : '—';
@@ -781,13 +798,13 @@ export default function CommandCenter() {
               <div style={CHIP}>
                 <span style={{ flex: 'none', width: '8px', height: '8px', borderRadius: '50%', background: '#7A84A0' }} />
                 <span style={CHIP_TEXT} title={tbView?.detail}>
-                  TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>{tbView?.submitted ?? '—'}</b>
+                  TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>{tbView?.submitted}</b>
                 </span>
               </div>
               <div style={CHIP}>
                 <span style={{ flex: 'none', width: '8px', height: '8px', borderRadius: '50%', background: '#7A84A0' }} />
-                <span style={CHIP_TEXT}>
-                  Open blockers <b style={{ color: '#232C42', fontWeight: 700 }}>0</b>
+                <span style={CHIP_TEXT} title={tbView?.blockerDetail || undefined}>
+                  Open blockers <b style={{ color: '#232C42', fontWeight: 700 }}>{tbView?.blockers}</b>
                 </span>
               </div>
               <div style={CHIP}>
@@ -813,7 +830,7 @@ export default function CommandCenter() {
                 }}
               />
               <span style={CHIP_TEXT} title={tbView?.detail}>
-                TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>{tbView?.submitted ?? '—'}</b>
+                TB submitted <b style={{ color: '#232C42', fontWeight: 700 }}>{tbView?.submitted}</b>
               </span>
             </div>
 
@@ -824,13 +841,12 @@ export default function CommandCenter() {
                   width: '8px',
                   height: '8px',
                   borderRadius: '50%',
-                  background: '#EF4444',
-                  boxShadow: '0 0 7px #EF4444',
-                  animation: 'fcPulse 2s ease-in-out infinite',
+                  background: blockerDot,
+                  ...(blockerCount ? { boxShadow: `0 0 7px ${blockerDot}`, animation: 'fcPulse 2s ease-in-out infinite' } : null),
                 }}
               />
-              <span style={CHIP_TEXT}>
-                Blockers <b style={{ color: '#B91C1C', fontWeight: 700 }}>3</b>
+              <span style={CHIP_TEXT} title={tbView?.blockerDetail || undefined}>
+                Blockers <b style={{ color: blockerCount ? '#B91C1C' : '#232C42', fontWeight: 700 }}>{tbView?.blockers}</b>
               </span>
             </div>
 
@@ -845,14 +861,11 @@ export default function CommandCenter() {
                   width: '8px',
                   height: '8px',
                   borderRadius: '50%',
-                  background: '#F59E0B',
-                  boxShadow: '0 0 7px #F59E0B',
-                  animation: 'fcPulse 2.2s ease-in-out infinite',
+                  background: '#9AA3BA',
                 }}
               />
-              <span style={CHIP_TEXT}>
-                Awaiting you <b style={{ color: '#B45309', fontWeight: 700 }}>2</b>
-              </span>
+              {/* no tasks are stored in the database yet, so there is no count to show */}
+              <span style={CHIP_TEXT}>Awaiting you</span>
             </HoverButton>
 
             <div style={CHIP}>
@@ -860,9 +873,8 @@ export default function CommandCenter() {
                 <circle cx="12" cy="12" r="9" />
                 <path d="M12 7v5l3 2" />
               </svg>
-              <span style={CHIP_TEXT}>
-                Sign-off due <b style={{ color: '#232C42', fontWeight: 700 }}>Jul 28</b>
-              </span>
+              {/* no sign-off due date is stored in the database yet */}
+              <span style={CHIP_TEXT}>Sign-off due</span>
             </div>
           </div>
           )}
